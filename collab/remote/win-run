@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""
+win-run — Run commands on the user's Windows host via Claude Cage's reverse SSH local-exec bridge.
+Communicates exclusively over VPS loopback (127.0.0.1:<port>) using the per-boot RAM token in
+/run/claude-cage/local-exec.env. Never touches external networks or Track 1 proxy rules.
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ENV_FILE = "/run/claude-cage/local-exec.env"
+DEFAULT_PORT = 18928
+
+
+def load_bridge_env():
+    port = DEFAULT_PORT
+    token = ""
+    if os.path.isfile(ENV_FILE):
+        try:
+            with open(ENV_FILE, "r", encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k == "CAGE_LOCAL_EXEC_PORT" and v.isdigit():
+                        port = int(v)
+                    elif k == "CAGE_LOCAL_EXEC_TOKEN":
+                        token = v
+        except OSError as e:
+            return None, None, f"无法读取 {ENV_FILE}: {e}"
+    if not token:
+        return None, None, (
+            f"未检测到本机算力执行桥凭证 ({ENV_FILE})。"
+            "请确认 Windows 端 Claude Cage 正在运行，且「文件直连与同步 → 本机算力执行桥」总开关已开启。"
+        )
+    return port, token, ""
+
+
+def api_request(method, path, payload=None, timeout=130):
+    port, token, err = load_bridge_env()
+    if err:
+        return None, err
+    url = f"http://127.0.0.1:{port}{path}"
+    data = None
+    headers = {"X-Cage-Exec-Token": token}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw), ""
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+            obj = json.loads(raw)
+            return obj, obj.get("error") or f"HTTP {e.code}"
+        except Exception:
+            return None, f"HTTP {e.code}: {raw or e.reason}"
+    except urllib.error.URLError as e:
+        return None, (
+            f"无法连接本机算力执行桥 (127.0.0.1:{port}): {e.reason}。"
+            "请确认 Windows 端 Claude Cage 正在运行且反向隧道已连接。"
+        )
+    except Exception as e:
+        return None, str(e)
+
+
+def format_env_human(data):
+    lines = [
+        f"Windows Host : {data.get('hostname', 'unknown')} ({data.get('platform', 'win32')})",
+        f"CPU / Memory : {data.get('cpus', '?')} cores · {data.get('freeMemGB', '?')} / {data.get('totalMemGB', '?')} GB free",
+        f"Bridge State : {'ENABLED' if data.get('enabled', True) else 'DISABLED'}",
+    ]
+    gpus = data.get("gpus") or []
+    if gpus:
+        for i, g in enumerate(gpus):
+            lines.append(
+                f"GPU [{i}]      : {g.get('name')} (VRAM {g.get('memoryFree', '?')} free / {g.get('memoryTotal', '?')} total, driver {g.get('driver', '?')})"
+            )
+    else:
+        lines.append("GPU          : None detected (nvidia-smi unavailable)")
+    lines.append(f"Python       : {data.get('python') or 'not on default PATH'}")
+    lines.append(f"Node.js      : {data.get('node') or 'not found'}")
+    if data.get("uv"):
+        lines.append(f"uv           : {data.get('uv')}")
+    if data.get("matlab"):
+        lines.append(f"MATLAB       : {data.get('matlab')}")
+    conda_envs = data.get("condaEnvs") or []
+    if conda_envs:
+        env_names = ", ".join(f"{e.get('name')} ({e.get('path')})" for e in conda_envs[:12])
+        lines.append(f"Conda Envs   : {env_names}")
+    dirs = data.get("authorizedDirs") or []
+    lines.append(f"Authorized Dirs ({len(dirs)}):")
+    for d in dirs:
+        ro = " [READ-ONLY]" if d.get("readOnly") else " [RW]"
+        lines.append(f"  - {d.get('remotePath')}  <->  {d.get('localPath')}{ro}")
+    return "\n".join(lines)
+
+
+def print_usage():
+    print(
+        """Usage:
+  win-run [options] [--] <command...>   Run a command on your Windows PC inside an authorized mounted folder
+  win-run --env [--refresh] [--json]    Inspect Windows GPU / CPU / Conda / Python / Node & authorized folders
+  win-run --jobs [--json]               List running & recent Windows jobs
+  win-run --logs <job_id> [--tail N]    View stdout/stderr logs for a background or completed job
+  win-run --kill <job_id>               Kill a running Windows job (and its entire process tree)
+  win-run --kill-all                    Emergency stop all running Windows jobs
+
+Options (must appear before <command>):
+  -d, --dir <path>      Working dir (/home/dev/win-mount/<proj>[/...] or Windows path). Defaults to cwd if mounted.
+  -t, --timeout <sec>   Timeout in seconds (sync default 120, max 600; --bg default 0 = unlimited)
+  --bg                  Start as a background job and return job_id immediately
+  --json                Output raw JSON
+  -h, --help            Show this help"""
+    )
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print_usage()
+        return 0
+
+    mode = "exec"
+    target_id = ""
+    cwd = ""
+    timeout_sec = None
+    bg = False
+    as_json = False
+    refresh = False
+    tail_chars = 20000
+    cmd_parts = []
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            cmd_parts = args[i + 1 :]
+            break
+        if a == "--env":
+            mode = "env"
+        elif a == "--refresh":
+            refresh = True
+        elif a == "--jobs":
+            mode = "jobs"
+        elif a == "--logs":
+            mode = "logs"
+            if i + 1 >= len(args):
+                sys.stderr.write("[win-run] --logs requires a job_id\n")
+                return 2
+            target_id = args[i + 1]
+            i += 1
+        elif a == "--tail":
+            if i + 1 >= len(args):
+                sys.stderr.write("[win-run] --tail requires an integer\n")
+                return 2
+            tail_chars = int(args[i + 1])
+            i += 1
+        elif a == "--kill":
+            mode = "kill"
+            if i + 1 >= len(args):
+                sys.stderr.write("[win-run] --kill requires a job_id\n")
+                return 2
+            target_id = args[i + 1]
+            i += 1
+        elif a == "--kill-all":
+            mode = "kill-all"
+        elif a in ("-d", "--dir"):
+            if i + 1 >= len(args):
+                sys.stderr.write(f"[win-run] {a} requires a directory path\n")
+                return 2
+            cwd = args[i + 1]
+            i += 1
+        elif a in ("-t", "--timeout"):
+            if i + 1 >= len(args):
+                sys.stderr.write(f"[win-run] {a} requires seconds\n")
+                return 2
+            timeout_sec = int(args[i + 1])
+            i += 1
+        elif a == "--bg":
+            bg = True
+        elif a == "--json":
+            as_json = True
+        elif a.startswith("-"):
+            sys.stderr.write(f"[win-run] Unknown option: {a} (use -- before command if needed)\n")
+            return 2
+        else:
+            cmd_parts = args[i:]
+            break
+        i += 1
+
+    if mode == "env":
+        path = "/env?refresh=1" if refresh else "/env"
+        res, err = api_request("GET", path, timeout=20)
+        if err and not res:
+            sys.stderr.write(f"[win-run] {err}\n")
+            return 1
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(format_env_human(res))
+        return 0
+
+    if mode == "jobs":
+        res, err = api_request("GET", "/jobs", timeout=15)
+        if err and not res:
+            sys.stderr.write(f"[win-run] {err}\n")
+            return 1
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        jobs = (res or {}).get("jobs") or []
+        if not jobs:
+            print("No local Windows jobs recorded.")
+            return 0
+        for j in jobs:
+            dur = round((j.get("durationMs") or 0) / 1000.0, 1)
+            print(
+                f"{j.get('id')}  [{j.get('status')}]  exit={j.get('exitCode')}  {dur}s  dir={j.get('remotePath')}  cmd={j.get('command', '')[:90]}"
+            )
+        return 0
+
+    if mode == "logs":
+        q = urllib.parse.urlencode({"tail": tail_chars})
+        res, err = api_request("GET", f"/jobs/{urllib.parse.quote(target_id)}/logs?{q}", timeout=15)
+        if err:
+            sys.stderr.write(f"[win-run] {err}\n")
+            return 1
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        job = (res or {}).get("job") or {}
+        print(f"Job: {job.get('id')} | Status: {job.get('status')} | Exit: {job.get('exitCode')} | Dir: {job.get('localCwd')}")
+        if job.get("stdout"):
+            print("--- STDOUT ---")
+            sys.stdout.write(job["stdout"])
+            if not job["stdout"].endswith("\n"):
+                print()
+        if job.get("stderr"):
+            print("--- STDERR ---")
+            sys.stdout.write(job["stderr"])
+            if not job["stderr"].endswith("\n"):
+                print()
+        return 0
+
+    if mode == "kill":
+        res, err = api_request("POST", f"/jobs/{urllib.parse.quote(target_id)}/kill", {}, timeout=15)
+        if err:
+            sys.stderr.write(f"[win-run] {err}\n")
+            return 1
+        print(json.dumps(res, ensure_ascii=False, indent=2) if as_json else f"Killed job {target_id}")
+        return 0
+
+    if mode == "kill-all":
+        res, err = api_request("POST", "/kill-all", {}, timeout=15)
+        if err:
+            sys.stderr.write(f"[win-run] {err}\n")
+            return 1
+        killed = (res or {}).get("killed", 0)
+        print(json.dumps(res, ensure_ascii=False, indent=2) if as_json else f"Stopped {killed} running Windows job(s).")
+        return 0
+
+    command = " ".join(cmd_parts).strip()
+    if not command:
+        sys.stderr.write("[win-run] Missing command. Run `win-run --help` for usage.\n")
+        return 2
+
+    if not cwd:
+        cur = os.getcwd()
+        if cur.startswith("/home/dev/win-mount/"):
+            cwd = cur
+
+    if bg:
+        payload = {"command": command, "cwd": cwd, "timeoutSec": timeout_sec if timeout_sec is not None else 0}
+        res, err = api_request("POST", "/jobs/start", payload, timeout=20)
+        if err:
+            sys.stderr.write(f"[win-run] {err}\n")
+            return 1
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            job = (res or {}).get("job") or {}
+            print(f"Started background Windows job: {job.get('id')} (cwd: {job.get('localCwd')})")
+            print(f"Inspect logs: win-run --logs {job.get('id')}")
+            print(f"Stop job    : win-run --kill {job.get('id')}")
+        return 0
+
+    t_sec = timeout_sec if timeout_sec is not None else 120
+    t_sec = max(2, min(600, t_sec))
+    payload = {"command": command, "cwd": cwd, "timeoutSec": t_sec}
+    res, err = api_request("POST", "/exec", payload, timeout=t_sec + 15)
+    if err and not res:
+        sys.stderr.write(f"[win-run] {err}\n")
+        return 1
+    if res and not res.get("ok") and res.get("error"):
+        sys.stderr.write(f"[win-run] {res.get('error')}\n")
+        return 1
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("exitCode") == 0 else int(res.get("exitCode") or 1)
+
+    if res.get("stdout"):
+        sys.stdout.write(res["stdout"])
+        sys.stdout.flush()
+    if res.get("stderr"):
+        sys.stderr.write(res["stderr"])
+        sys.stderr.flush()
+    exit_code = res.get("exitCode")
+    return 0 if exit_code == 0 else (int(exit_code) if isinstance(exit_code, int) and exit_code > 0 else 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

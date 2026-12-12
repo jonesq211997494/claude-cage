@@ -1,0 +1,41 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Cage · 离线审批</title><style>body{font:17px/1.65 system-ui;margin:2rem auto;padding:0 1rem;max-width:32rem;overflow-wrap:anywhere}textarea,button{box-sizing:border-box;width:100%;padding:.8em;margin:.5em 0;font:inherit}textarea{font:14px monospace}button{cursor:pointer}output{display:block;white-space:pre-wrap}</style>
+<h1>Cage · 离线审批</h1><p>仅接受本人电脑生成的请求。核对连接和项目短码后签名。拒绝时清空请求即可。私钥仅在本浏览器中使用。</p>
+<label>请求<textarea id="input" rows="5" maxlength="1024"></textarea></label><button id="review">核对请求</button><output id="detail"></output><button disabled id="approve">确认并签名</button>
+<label>传回电脑的签名<textarea readonly id="answer" rows="6"></textarea></label><output id="fingerprint"></output>
+<script type="module">
+const $=id=>document.getElementById(id), bytes=s=>new TextEncoder().encode(s), b64=a=>btoa(String.fromCharCode(...new Uint8Array(a)));
+let reviewed='';
+function reset(){reviewed='';$('approve').disabled=true;$('answer').value='';$('detail').textContent='';$('fingerprint').textContent='';}
+$('input').oninput=reset;
+function parse(s){
+ const [v,action,scope,text,id,end]=JSON.parse(s);
+ if(v!=='CAGE-1'||!['compute','pair','disable'].includes(action)||!/^[a-f0-9]{12}$/.test(scope)||!/^[\w-]{32}$/.test(id)||!Number.isSafeInteger(end)||end<=Date.now()||end>Date.now()+150000||typeof text!=='string'||/[\p{Cc}\p{Cf}]/u.test(text)||s!==JSON.stringify([v,action,scope,text,id,end])) throw Error();
+ return {action,id,detail:`${action} · 连接 ${scope}\n${text}\n截至 ${new Date(end).toLocaleTimeString()}`};
+}
+$('review').onclick=()=>{reset();try{const raw=$('input').value.trim();$('detail').textContent=parse(raw).detail;reviewed=raw;$('approve').disabled=false;}catch{$('detail').textContent='无效或已过期，请核对时间。';}};
+const request=r=>new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
+async function device(pair){
+ const open=indexedDB.open('cage-device-v1',1);open.onupgradeneeded=()=>open.result.createObjectStore('keys');
+ const db=await request(open);
+ try{
+  const old=await request(db.transaction('keys').objectStore('keys').get('signer'));
+  if(old) return old;
+  if(!pair)throw Error();
+  const key=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify']);
+  const tx=db.transaction('keys','readwrite');tx.objectStore('keys').add(key,'signer');
+  await new Promise((ok,no)=>{tx.oncomplete=ok;tx.onabort=no;});return key;
+ }finally{db.close();}
+}
+$('approve').onclick=async()=>{
+ const raw=reviewed;$('approve').disabled=true;
+ try{
+  const {action,id}=parse(raw);const key=await device(action==='pair');
+  const publicKey=b64(await crypto.subtle.exportKey('spki',key.publicKey));
+  const signature=b64(await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key.privateKey,bytes(raw)));
+  const fp=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes(publicKey))),n=>n.toString(16).padStart(2,'0')).join('').slice(0,24);
+  if(raw!==reviewed)return;parse(raw);$('fingerprint').textContent='设备指纹：'+fp;$('answer').value=JSON.stringify({id,publicKey,signature});
+ }catch{$('detail').textContent='签名失败，请核对时间、配对状态、安全上下文与浏览器存储。';}
+};
+</script></html>

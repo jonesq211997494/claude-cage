@@ -1,0 +1,1235 @@
+#!/usr/bin/env python3
+"""Controlled VPS entrypoint for AgentCollab -> Cage-Claude (--stdio-v1).
+
+Enforces:
+1. Two-phase handoff: never accept or receive prompt before seat lock, remote
+   allowlist, live FUSE+upstream mount check, Track 1 preflight gate, and CLI
+   auth check all pass.
+2. Shared seat mutual exclusion with Claude Desktop, PTY CLI, interactive shell
+   Claude, and Local VM mode (refuses with `busy`; never kills active sessions).
+3. OS-level bubblewrap (bwrap) sandbox mounting ONLY the single allowlisted
+   project directory read-only, plus Claude Code --restricted --tools Read,Glob,Grep.
+4. Per-session remote ledger distinguishing failed_before_exec,
+   interrupted_during_turn, result_undelivered, and completed, with explicit
+   --status / --resolve operator recovery commands.
+"""
+import argparse
+import base64
+import binascii
+import fcntl
+import glob
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+LOCK_DIR = "/run/claude-cage"
+TRANSITION_LOCK = os.path.join(LOCK_DIR, "transition.lock")
+COLLAB_LOCK = os.path.join(LOCK_DIR, "collab.lock")
+PTY_CLAUDE_LOCK = os.path.join(LOCK_DIR, "pty-claude.lock")
+DESKTOP_STARTING_LOCK = os.path.join(LOCK_DIR, "desktop-starting.lock")
+LOCAL_VM_FLAG = os.path.join(LOCK_DIR, "local-vm-active")
+
+ALLOWLIST_FILE = "/etc/claude-cage/collab-projects.json"
+PREFLIGHT_SCRIPT = "/usr/local/bin/claude-preflight-gate.sh"
+MAINT_FLAG = "/run/claude-cage-network-maintenance"
+CLAUDE_BIN = "/home/dev/.local/bin/claude"
+BWRAP_BIN = "/usr/bin/bwrap"
+WIN_MOUNT_ROOT = "/home/dev/win-mount"
+WEBDAV_UPSTREAM_HOST = "127.0.0.1"
+WEBDAV_UPSTREAM_PORT = 18925
+LEDGER_DIR = "/home/dev/.local/state/claude-cage/collab-sessions"
+ACCOUNTS_REGISTRY_FILE = "/home/dev/.local/state/claude-cage/accounts.json"
+ACCOUNT_ENVS_DIR = "/home/dev/.local/state/claude-cage/account-envs"
+ACCOUNTS_CONFIG_ROOT = "/home/dev/.claude-accounts"
+DEFAULT_CLAUDE_CONFIG_DIR = "/home/dev/.claude"
+CLAUDE_PROJECTS_DIR = "/home/dev/.claude/projects"
+SAFE_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+ALLOWED_ACCOUNT_ENV_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+)
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+SAFE_SEGMENT_RE = re.compile(r"^[^/\\\x00-\x1f\x7f]+$")
+MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:\-\[\]]{0,79}$")
+VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+MAX_PROJECT_DEPTH = 16
+
+LOCAL_EXEC_ENV_FILE = os.path.join(LOCK_DIR, "local-exec.env")
+LOCAL_EXEC_MCP_SCRIPT = "/usr/local/bin/cage-local-exec-mcp.py"
+LOCAL_EXEC_DEFAULT_PORT = 18928
+LOCAL_EXEC_ALLOWED_TOOLS = (
+    "mcp__win-local-exec__local_env_info",
+    "mcp__win-local-exec__local_exec",
+    "mcp__win-local-exec__local_start_job",
+    "mcp__win-local-exec__local_job_status",
+    "mcp__win-local-exec__local_kill_job",
+)
+
+MAX_IMAGES = 5
+MAX_IMAGE_B64_CHARS = 8_500_000
+MAX_IMAGE_BYTES = 6 * 1024 * 1024
+ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def blocked(reason, **extra):
+    payload = {"type": "blocked", "reason": reason}
+    for k, v in extra.items():
+        if v is not None:
+            payload[k] = v
+    try:
+        emit(payload)
+    except BrokenPipeError:
+        pass
+    return 0
+
+
+def ensure_dir(path, mode=0o700):
+    os.makedirs(path, mode=mode, exist_ok=True)
+
+
+def open_lock(path):
+    ensure_dir(LOCK_DIR, 0o700)
+    return os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+
+
+def is_flock_held(path):
+    if not os.path.exists(path):
+        return False
+    fd = open_lock(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def acquire_flock_blocking(path, timeout_sec=5.0):
+    fd = open_lock(path)
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+
+
+def acquire_flock_nonblocking(path):
+    fd = open_lock(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+
+
+def scan_live_claude_processes():
+    uid = os.getuid()
+    my_pid = os.getpid()
+    has_desktop = False
+    has_claude_cli = False
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/comm", "rb") as f:
+                comm = f.read().decode("utf-8", "replace").strip()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read()
+            argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+            joined = " ".join(argv)
+        except OSError:
+            continue
+        if comm in ("claude-desktop", "cowork-linux-he"):
+            has_desktop = True
+            continue
+        if comm == "Xtigervnc" and ":20" in argv:
+            has_desktop = True
+            continue
+        if argv:
+            exe0 = argv[0]
+            if (
+                exe0 == CLAUDE_BIN
+                or exe0.endswith("/@anthropic-ai/claude-code/bin/claude.exe")
+                or exe0.endswith("/claude-code/bin/claude")
+                or (comm in ("claude", "claude.exe") and "claude-code" in joined)
+            ):
+                has_claude_cli = True
+    return has_desktop, has_claude_cli
+
+
+def scan_live_claude_or_desktop():
+    has_desktop, has_claude_cli = scan_live_claude_processes()
+    return has_desktop or has_claude_cli
+
+
+def detect_seat_holder():
+    if os.path.exists(LOCAL_VM_FLAG):
+        return "local-vm"
+    if is_flock_held(COLLAB_LOCK):
+        return "collab"
+    if is_flock_held(PTY_CLAUDE_LOCK):
+        return "pty"
+    if is_flock_held(DESKTOP_STARTING_LOCK):
+        return "desktop"
+    has_desktop, has_claude_cli = scan_live_claude_processes()
+    if has_desktop:
+        return "desktop"
+    if has_claude_cli:
+        return "stray"
+    return "unknown"
+
+
+def validate_project_path_syntax(project):
+    if not isinstance(project, str):
+        return False
+    prefix = WIN_MOUNT_ROOT + "/"
+    if not project.startswith(prefix) or project.endswith("/"):
+        return False
+    rel = project[len(prefix):]
+    if not rel or "\\" in rel:
+        return False
+    parts = rel.split("/")
+    if not (1 <= len(parts) <= MAX_PROJECT_DEPTH):
+        return False
+    for seg in parts:
+        if not seg or seg in (".", "..") or not SAFE_SEGMENT_RE.match(seg):
+            return False
+    return True
+
+
+def load_root_allowlist():
+    try:
+        lst = os.lstat(ALLOWLIST_FILE)
+    except OSError:
+        return None
+    if os.path.islink(ALLOWLIST_FILE) or not os.path.isfile(ALLOWLIST_FILE):
+        return None
+    if lst.st_uid != 0 or (lst.st_mode & 0o022) != 0:
+        return None
+    try:
+        with open(ALLOWLIST_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    allowed = {}
+    for item in data:
+        if isinstance(item, str):
+            p, mode, local_exec = item, "ro", False
+        elif isinstance(item, dict):
+            p = item.get("path")
+            mode = item.get("mode", "ro")
+            local_exec = item.get("localExec") is True
+        else:
+            continue
+        if mode not in ("ro", "rw"):
+            continue
+        if validate_project_path_syntax(p):
+            allowed[p] = {"mode": mode, "localExec": bool(local_exec and mode == "rw")}
+    return allowed
+
+
+def find_allowlist_match(allowlist, project):
+    if not allowlist or not isinstance(project, str):
+        return None
+    best_path = None
+    best_entry = None
+    for allowed_path, entry in allowlist.items():
+        if project == allowed_path or project.startswith(allowed_path + "/"):
+            if best_path is None or len(allowed_path) > len(best_path):
+                best_path = allowed_path
+                best_entry = entry
+    return best_entry
+
+
+def verify_live_mount(project):
+    # 1. Verify /home/dev/win-mount is an active mountpoint and not a symlink
+    if os.path.islink(WIN_MOUNT_ROOT) or not os.path.isdir(WIN_MOUNT_ROOT):
+        return False
+    try:
+        mp = subprocess.run(
+            ["/usr/bin/mountpoint", "-q", WIN_MOUNT_ROOT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if mp.returncode != 0:
+            return False
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+    # 2. Verify upstream reverse SSH tunnel to Windows WebDAV is actually listening
+    try:
+        with socket.create_connection((WEBDAV_UPSTREAM_HOST, WEBDAV_UPSTREAM_PORT), timeout=2.5):
+            pass
+    except OSError:
+        return False
+
+    # 3. Bound symlink walk, realpath, isdir, and listdir in a subprocess so a hung FUSE mount fails closed
+    probe_code = (
+        "import os, sys\n"
+        "root, proj = sys.argv[1], sys.argv[2]\n"
+        "assert not os.path.islink(root)\n"
+        "rel = proj[len(root) + 1:]\n"
+        "cur = root\n"
+        "for seg in rel.split('/'):\n"
+        "    cur = cur + '/' + seg\n"
+        "    assert not os.path.islink(cur)\n"
+        "assert os.path.realpath(proj) == proj\n"
+        "assert os.path.isdir(proj)\n"
+        "os.listdir(proj)\n"
+    )
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-c", probe_code, WIN_MOUNT_ROOT, project],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if probe.returncode != 0:
+            return False
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+    # 4. Defense-in-depth in-process symlink walk & canonical realpath verification
+    try:
+        cur = WIN_MOUNT_ROOT
+        for seg in project[len(WIN_MOUNT_ROOT) + 1:].split("/"):
+            cur = cur + "/" + seg
+            if os.path.islink(cur):
+                return False
+        if os.path.realpath(project) != project:
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def verify_local_exec_bridge():
+    try:
+        if os.path.islink(LOCAL_EXEC_ENV_FILE) or not os.path.isfile(LOCAL_EXEC_ENV_FILE):
+            return False
+        if not os.access(LOCAL_EXEC_ENV_FILE, os.R_OK):
+            return False
+        if os.path.islink(LOCAL_EXEC_MCP_SCRIPT) or not os.path.isfile(LOCAL_EXEC_MCP_SCRIPT):
+            return False
+        if not os.access(LOCAL_EXEC_MCP_SCRIPT, os.R_OK):
+            return False
+        port = LOCAL_EXEC_DEFAULT_PORT
+        token = ""
+        with open(LOCAL_EXEC_ENV_FILE, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k == "CAGE_LOCAL_EXEC_PORT" and v.isdigit():
+                    port = int(v)
+                elif k == "CAGE_LOCAL_EXEC_TOKEN":
+                    token = v
+        if not token or not (1 <= port <= 65535):
+            return False
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0):
+            return True
+    except OSError:
+        return False
+
+
+def prepare_local_exec_mcp_config():
+    ensure_dir(LOCK_DIR, 0o700)
+    mcp_dir = os.path.join(LOCK_DIR, f"collab-mcp-{os.getpid()}-{secrets.token_hex(6)}")
+    os.mkdir(mcp_dir, 0o700)
+    cfg_path = os.path.join(mcp_dir, "mcp-config.json")
+    cfg_obj = {
+        "mcpServers": {
+            "win-local-exec": {
+                "type": "stdio",
+                "command": "python3",
+                "args": [LOCAL_EXEC_MCP_SCRIPT],
+            }
+        }
+    }
+    payload = json.dumps(cfg_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+    except Exception:
+        shutil.rmtree(mcp_dir, ignore_errors=True)
+        raise
+    return mcp_dir, cfg_path
+
+
+def detect_image_format(data):
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", "png"
+    if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", "jpg"
+    if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return None, None
+
+
+def prepare_turn_images(raw_images):
+    if raw_images is None:
+        return True, None, []
+    if not isinstance(raw_images, list) or len(raw_images) > MAX_IMAGES:
+        return False, None, []
+    if len(raw_images) == 0:
+        return True, None, []
+    decoded_items = []
+    for item in raw_images:
+        if not isinstance(item, dict):
+            return False, None, []
+        mime = item.get("mimeType")
+        if not isinstance(mime, str) or mime.strip().lower() not in ALLOWED_IMAGE_MIMES:
+            return False, None, []
+        b64 = item.get("data")
+        if not isinstance(b64, str):
+            return False, None, []
+        cleaned = re.sub(r"\s+", "", b64)
+        if not cleaned or len(cleaned) > MAX_IMAGE_B64_CHARS:
+            return False, None, []
+        try:
+            raw_bytes = base64.b64decode(cleaned, validate=True)
+        except (ValueError, binascii.Error):
+            return False, None, []
+        if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+            return False, None, []
+        detected_mime, ext = detect_image_format(raw_bytes)
+        if not detected_mime or not ext:
+            return False, None, []
+        decoded_items.append((ext, raw_bytes))
+
+    ensure_dir(LOCK_DIR, 0o700)
+    img_dir = os.path.join(LOCK_DIR, f"collab-img-{os.getpid()}-{secrets.token_hex(6)}")
+    os.mkdir(img_dir, 0o700)
+    paths = []
+    try:
+        for idx, (ext, raw_bytes) in enumerate(decoded_items, start=1):
+            img_path = os.path.join(img_dir, f"img_{idx}.{ext}")
+            fd = os.open(img_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_bytes)
+            paths.append(img_path)
+    except Exception:
+        shutil.rmtree(img_dir, ignore_errors=True)
+        raise
+    return True, img_dir, paths
+
+
+def verify_preflight_gate():
+    if os.path.exists(MAINT_FLAG):
+        return False
+    try:
+        lst = os.lstat(PREFLIGHT_SCRIPT)
+    except OSError:
+        return False
+    if os.path.islink(PREFLIGHT_SCRIPT) or not os.path.isfile(PREFLIGHT_SCRIPT):
+        return False
+    if lst.st_uid != 0 or (lst.st_mode & 0o022) != 0 or not os.access(PREFLIGHT_SCRIPT, os.X_OK):
+        return False
+    try:
+        r = subprocess.run(
+            [PREFLIGHT_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and bool(re.search(r"^\[PREFLIGHT-PASS\] ", r.stdout, re.M))
+
+
+def resolve_active_claude_account():
+    """Resolve currently active Claude account config dir, shared history mode & optional API env safely."""
+    acc_id = "default"
+    shared_history = True
+    try:
+        if os.path.isfile(ACCOUNTS_REGISTRY_FILE) and not os.path.islink(ACCOUNTS_REGISTRY_FILE):
+            st = os.lstat(ACCOUNTS_REGISTRY_FILE)
+            if st.st_uid == os.getuid():
+                with open(ACCOUNTS_REGISTRY_FILE, "r", encoding="utf-8") as f:
+                    reg = json.load(f)
+                cand = str(reg.get("activeId") or "default").strip()
+                if cand == "default" or SAFE_ACCOUNT_ID_RE.fullmatch(cand):
+                    acc_id = cand
+                if isinstance(reg.get("sharedHistory"), bool):
+                    shared_history = reg["sharedHistory"]
+    except (OSError, ValueError):
+        acc_id = "default"
+        shared_history = True
+
+    if acc_id == "default":
+        config_dir = DEFAULT_CLAUDE_CONFIG_DIR
+        is_default = True
+    else:
+        cand_dir = os.path.join(ACCOUNTS_CONFIG_ROOT, acc_id)
+        try:
+            ensure_dir(ACCOUNTS_CONFIG_ROOT, 0o700)
+            ensure_dir(cand_dir, 0o700)
+            base_real = os.path.realpath(ACCOUNTS_CONFIG_ROOT)
+            cand_real = os.path.realpath(cand_dir)
+            if (
+                os.path.islink(cand_dir)
+                or os.path.dirname(cand_real) != base_real
+                or os.lstat(cand_real).st_uid != os.getuid()
+            ):
+                acc_id = "default"
+                config_dir = DEFAULT_CLAUDE_CONFIG_DIR
+                is_default = True
+            else:
+                config_dir = cand_real
+                is_default = False
+        except OSError:
+            acc_id = "default"
+            config_dir = DEFAULT_CLAUDE_CONFIG_DIR
+            is_default = True
+
+    extra_env = {}
+    env_file = os.path.join(ACCOUNT_ENVS_DIR, f"{acc_id}.json")
+    try:
+        if os.path.isfile(env_file) and not os.path.islink(env_file):
+            st = os.lstat(env_file)
+            if st.st_uid == os.getuid():
+                with open(env_file, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for k in ALLOWED_ACCOUNT_ENV_KEYS:
+                        v = raw.get(k)
+                        if isinstance(v, str) and v.strip() and "\n" not in v and "\r" not in v and "\x00" not in v:
+                            extra_env[k] = v.strip()
+    except (OSError, ValueError):
+        extra_env = {}
+
+    return {
+        "id": acc_id,
+        "configDir": config_dir,
+        "isDefault": is_default,
+        "sharedHistory": shared_history,
+        "env": extra_env,
+    }
+
+
+def build_claude_env(account):
+    env = os.environ.copy()
+    env["LANG"] = "zh_TW.UTF-8"
+    env["LC_ALL"] = "zh_TW.UTF-8"
+    env["HOME"] = "/home/dev"
+    env["PATH"] = "/home/dev/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    for k in ALLOWED_ACCOUNT_ENV_KEYS:
+        env.pop(k, None)
+    if not account["isDefault"]:
+        env["CLAUDE_CONFIG_DIR"] = account["configDir"]
+    for k, v in account.get("env", {}).items():
+        env[k] = v
+    return env
+
+
+def bwrap_base_args(project=None, mode="ro", account=None, img_dir=None, mcp_cfg_path=None, enable_local_exec=False):
+    acc = account or resolve_active_claude_account()
+    ensure_dir(LOCK_DIR, 0o700)
+    args = [
+        BWRAP_BIN,
+        "--die-with-parent",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--tmpfs", LOCK_DIR,
+        "--tmpfs", "/home/dev",
+        "--ro-bind", "/home/dev/.local", "/home/dev/.local",
+    ]
+    if acc["isDefault"]:
+        args += ["--bind", "/home/dev/.claude", "/home/dev/.claude"]
+        if os.path.isfile("/home/dev/.claude.json") and not os.path.islink("/home/dev/.claude.json"):
+            args += ["--ro-bind", "/home/dev/.claude.json", "/home/dev/.claude.json"]
+    else:
+        args += ["--dir", ACCOUNTS_CONFIG_ROOT, "--bind", acc["configDir"], acc["configDir"]]
+        if acc.get("sharedHistory", True):
+            # Bind ONLY shared session history/todos/plans (and read-only CLAUDE.md) — NEVER .credentials.json!
+            args += ["--dir", DEFAULT_CLAUDE_CONFIG_DIR]
+            for rel in ("projects", "todos", "plans"):
+                shared_dir = os.path.join(DEFAULT_CLAUDE_CONFIG_DIR, rel)
+                ensure_dir(shared_dir, 0o700)
+                args += ["--bind", shared_dir, shared_dir]
+            shared_md = os.path.join(DEFAULT_CLAUDE_CONFIG_DIR, "CLAUDE.md")
+            if os.path.isfile(shared_md) and not os.path.islink(shared_md):
+                args += ["--ro-bind", shared_md, shared_md]
+    if img_dir:
+        args += ["--ro-bind", img_dir, img_dir]
+    if enable_local_exec and mcp_cfg_path:
+        args += [
+            "--dir", os.path.dirname(mcp_cfg_path),
+            "--ro-bind", mcp_cfg_path, mcp_cfg_path,
+            "--ro-bind", LOCAL_EXEC_ENV_FILE, LOCAL_EXEC_ENV_FILE,
+            "--ro-bind", LOCAL_EXEC_MCP_SCRIPT, LOCAL_EXEC_MCP_SCRIPT,
+        ]
+    args += ["--dir", WIN_MOUNT_ROOT]
+    if project:
+        prefix = WIN_MOUNT_ROOT + "/"
+        if project.startswith(prefix):
+            rel_parts = project[len(prefix):].split("/")
+            cur = WIN_MOUNT_ROOT
+            for parent_seg in rel_parts[:-1]:
+                cur = cur + "/" + parent_seg
+                args += ["--dir", cur]
+        bind_flag = "--bind" if mode == "rw" else "--ro-bind"
+        args += [bind_flag, project, project, "--chdir", project]
+    return args
+
+
+def verify_claude_auth(project, account=None):
+    if not os.access(BWRAP_BIN, os.X_OK) or not os.access(CLAUDE_BIN, os.X_OK):
+        return False
+    acc = account or resolve_active_claude_account()
+    cmd = bwrap_base_args(project, account=acc) + ["--", CLAUDE_BIN, "auth", "status"]
+    try:
+        r = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=build_claude_env(acc),
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.returncode != 0:
+        return False
+    try:
+        info = json.loads(r.stdout)
+    except ValueError:
+        return False
+    return info.get("loggedIn") is True
+
+
+def transcript_paths(session_id, account=None):
+    acc = account or resolve_active_claude_account()
+    proj_dir = (
+        os.path.join(DEFAULT_CLAUDE_CONFIG_DIR, "projects")
+        if acc.get("sharedHistory", True)
+        else os.path.join(acc["configDir"], "projects")
+    )
+    pattern = os.path.join(proj_dir, "*", f"{session_id}.jsonl")
+    return [p for p in glob.glob(pattern) if os.path.isfile(p)]
+
+
+def ledger_path(session_id):
+    return os.path.join(LEDGER_DIR, f"{session_id}.json")
+
+
+def read_ledger(session_id):
+    p = ledger_path(session_id)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"sessionId": session_id, "state": "unknown", "detail": "corrupt_ledger"}
+
+
+def write_ledger(session_id, record):
+    ensure_dir(LEDGER_DIR, 0o700)
+    p = ledger_path(session_id)
+    tmp = f"{p}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(record, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+class StdinLineReader:
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = bytearray()
+
+    def read_json_line(self, timeout_sec, max_bytes=4 * 1024 * 1024):
+        deadline = time.monotonic() + timeout_sec
+        search_from = 0
+        while True:
+            nl = self.buf.find(b"\n", search_from)
+            if nl != -1:
+                raw = bytes(self.buf[:nl])
+                del self.buf[:nl + 1]
+                try:
+                    return json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    return None
+            search_from = len(self.buf)
+            if len(self.buf) > max_bytes:
+                return None
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            try:
+                r, _, _ = select.select([self.fd], [], [], rem)
+            except InterruptedError:
+                continue
+            if not r:
+                return None
+            try:
+                chunk = os.read(self.fd, 65536)
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            self.buf.extend(chunk)
+
+
+def kill_process_group(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.monotonic() + 2.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def acquire_collab_seat(session_id, project):
+    tfd = acquire_flock_blocking(TRANSITION_LOCK, 5.0)
+    if tfd is None:
+        return None, detect_seat_holder()
+    try:
+        holder = detect_seat_holder()
+        if holder != "unknown":
+            return None, holder
+        cfd = acquire_flock_nonblocking(COLLAB_LOCK)
+        if cfd is None:
+            return None, "collab"
+        os.ftruncate(cfd, 0)
+        os.lseek(cfd, 0, os.SEEK_SET)
+        os.write(
+            cfd,
+            json.dumps(
+                {"pid": os.getpid(), "sessionId": session_id, "project": project, "ts": time.time()},
+                ensure_ascii=False,
+            ).encode("utf-8"),
+        )
+        return cfd, None
+    finally:
+        os.close(tfd)
+
+
+def run_stdio_v1():
+    stdin_fd = sys.stdin.fileno()
+    reader = StdinLineReader(stdin_fd)
+    req = reader.read_json_line(10.0, max_bytes=64 * 1024)
+    if not isinstance(req, dict):
+        return 1
+    if req.get("op") != "acquire" or req.get("v") != 1:
+        return 1
+    project = req.get("project")
+    session_id = req.get("sessionId")
+    resume = req.get("resume")
+    req_mode = req.get("mode", "ro")
+    raw_local_exec = req.get("localExec", False)
+    raw_model = req.get("model")
+    raw_effort = req.get("effort")
+    if not isinstance(session_id, str) or not UUID_RE.match(session_id) or not isinstance(resume, bool):
+        return 1
+    if req_mode not in ("ro", "rw"):
+        return 1
+    if not isinstance(raw_local_exec, bool):
+        return 1
+    req_local_exec = raw_local_exec
+    model = None
+    if raw_model is not None and raw_model != "" and raw_model != "default":
+        if not isinstance(raw_model, str) or not MODEL_RE.match(raw_model):
+            return 1
+        model = raw_model
+    effort = None
+    if raw_effort is not None and raw_effort != "" and raw_effort != "default":
+        if not isinstance(raw_effort, str) or raw_effort.lower() not in VALID_EFFORTS:
+            return 1
+        effort = raw_effort.lower()
+    if not validate_project_path_syntax(project):
+        return blocked("unbound")
+
+    # 1. Independent remote root-owned project allowlist & mode/localExec ceiling (with subdirectory inheritance)
+    allowlist = load_root_allowlist()
+    matched_allow = find_allowlist_match(allowlist, project)
+    if matched_allow is None:
+        return blocked("unbound")
+    if req_mode == "rw" and matched_allow["mode"] != "rw":
+        return blocked("readonly")
+    if req_local_exec:
+        if req_mode != "rw" or matched_allow["mode"] != "rw" or matched_allow.get("localExec") is not True:
+            return blocked("local_exec_denied")
+
+    # 2. Seat mutual exclusion (fails closed without touching Desktop/PTY/other collab)
+    collab_fd, busy_holder = acquire_collab_seat(session_id, project)
+    if collab_fd is None:
+        return blocked("busy", holder=busy_holder or "unknown")
+
+    img_dir = None
+    mcp_dir = None
+    try:
+        account = resolve_active_claude_account()
+        # 3. Remote session state & transcript integrity check
+        ledger = read_ledger(session_id)
+        has_transcript = bool(transcript_paths(session_id, account=account))
+        if ledger is not None:
+            if ledger.get("project") != project:
+                return blocked("unbound")
+            if ledger.get("state") == "unknown":
+                return blocked("unknown")
+        if resume:
+            if not has_transcript:
+                return blocked("lost")
+            if ledger is not None and ledger.get("state") != "completed":
+                return blocked("unknown")
+        else:
+            if has_transcript or (ledger is not None and ledger.get("state") != "failed_before_exec"):
+                return blocked("unknown")
+
+        # 4. Live FUSE mount + upstream Windows WebDAV health check
+        if not verify_live_mount(project):
+            return blocked("mount")
+
+        # 4b. Verify local-exec bridge env & loopback tunnel when localExec mode is requested
+        if req_local_exec and not verify_local_exec_bridge():
+            return blocked("local_exec_denied")
+
+        # 5. Live Track 1 preflight gate as dev
+        if not verify_preflight_gate():
+            return blocked("gate")
+
+        # 6. Verify Claude CLI is authenticated BEFORE accepting prompt
+        if not verify_claude_auth(project, account=account):
+            return blocked("auth")
+
+        # Phase 1 complete: signal ready; only now may client serialize & send prompt
+        try:
+            emit({
+                "type": "ready",
+                "v": 1,
+                "project": project,
+                "sessionId": session_id,
+                "resume": resume,
+                "mode": req_mode,
+                "localExec": req_local_exec,
+            })
+        except BrokenPipeError:
+            return 1
+
+        # Phase 2: receive prompt (and optional multi-modal images up to 5 x 6MB)
+        prompt_msg = reader.read_json_line(30.0, max_bytes=48 * 1024 * 1024)
+        if not isinstance(prompt_msg, dict):
+            return 1
+        if prompt_msg.get("op") != "prompt" or prompt_msg.get("sessionId") != session_id:
+            return 1
+        prompt_text = prompt_msg.get("text")
+        if not isinstance(prompt_text, str):
+            return 1
+        ok_imgs, img_dir, img_paths = prepare_turn_images(prompt_msg.get("images"))
+        if not ok_imgs:
+            return 1
+        if not prompt_text.strip() and not img_paths:
+            return 1
+
+        final_prompt = prompt_text
+        if img_paths:
+            final_prompt = (
+                prompt_text
+                + "\n\n[Attached images — inspect with Read tool if helpful]\n"
+                + "\n".join(f"@{p}" for p in img_paths)
+            )
+
+        mcp_cfg_path = None
+        if req_local_exec:
+            mcp_dir, mcp_cfg_path = prepare_local_exec_mcp_config()
+
+        # Record in-flight turn BEFORE launching Claude so crash/SIGKILL leaves `unknown`
+        prev_turns = int(ledger.get("turnCount", 0)) if isinstance(ledger, dict) else 0
+        prev_finished = ledger.get("lastFinishedAt") if isinstance(ledger, dict) else None
+        started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        write_ledger(session_id, {
+            "sessionId": session_id,
+            "project": project,
+            "state": "unknown",
+            "detail": "in_flight",
+            "mode": req_mode,
+            "localExec": req_local_exec,
+            "model": model or "default",
+            "effort": effort or "default",
+            "turnCount": prev_turns + 1,
+            "lastStartedAt": started_at,
+            "lastFinishedAt": prev_finished,
+        })
+
+        # Launch sandboxed Claude Code (read-only by default; controlled edit tools only in rw mode;
+        # VPS Bash always disabled; optional win-local-exec MCP only when explicitly authorized)
+        tools_spec = "Read,Glob,Grep,Edit,Write" if req_mode == "rw" else "Read,Glob,Grep"
+        allowed_tools_spec = tools_spec
+        if req_local_exec:
+            allowed_tools_spec = tools_spec + "," + ",".join(LOCAL_EXEC_ALLOWED_TOOLS)
+        perm_mode = "acceptEdits" if req_mode == "rw" else "dontAsk"
+        claude_args = [
+            CLAUDE_BIN,
+            "--print",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--forward-subagent-text",
+            "--restricted",
+            "--tools", tools_spec,
+            "--allowedTools", allowed_tools_spec,
+            "--permission-mode", perm_mode,
+            "--permission-prompts", "none",
+        ]
+        if req_local_exec and mcp_cfg_path:
+            claude_args += ["--mcp-config", mcp_cfg_path, "--strict-mcp-config"]
+        else:
+            claude_args += ["--strict-mcp-config"]
+        claude_args += [
+            "--disable-slash-commands",
+            "--no-chrome",
+        ]
+        if model:
+            claude_args += ["--model", model]
+        if effort:
+            claude_args += ["--effort", effort]
+        if resume:
+            claude_args += ["--resume", session_id]
+        else:
+            claude_args += ["--session-id", session_id]
+
+        cmd = (
+            bwrap_base_args(
+                project,
+                mode=req_mode,
+                account=account,
+                img_dir=img_dir,
+                mcp_cfg_path=mcp_cfg_path,
+                enable_local_exec=req_local_exec,
+            )
+            + ["--"]
+            + claude_args
+        )
+        env = build_claude_env(account)
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+
+        aborted = {"flag": False}
+        def on_signal(_signum, _frame):
+            aborted["flag"] = True
+        signal.signal(signal.SIGTERM, on_signal)
+        signal.signal(signal.SIGINT, on_signal)
+        signal.signal(signal.SIGHUP, on_signal)
+
+        try:
+            proc.stdin.write(final_prompt.encode("utf-8"))
+            proc.stdin.close()
+        except OSError:
+            pass
+
+        out_fd = proc.stdout.fileno()
+        os.set_blocking(out_fd, False)
+        buf = bytearray()
+        saw_init = False
+        saw_success_result = False
+        saw_error_result = False
+        stdout_broken = False
+        stdin_eof = False
+
+        def handle_raw_line(raw_line):
+            nonlocal saw_init, saw_success_result, saw_error_result, stdout_broken
+            raw_line = raw_line.strip()
+            if not raw_line:
+                return
+            try:
+                ev = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return
+            if isinstance(ev, dict):
+                if ev.get("type") == "system" and ev.get("subtype") == "init" and ev.get("session_id") == session_id:
+                    saw_init = True
+                elif ev.get("type") == "result" and ev.get("session_id") == session_id:
+                    if ev.get("subtype") == "success" and not ev.get("is_error"):
+                        saw_success_result = True
+                    else:
+                        saw_error_result = True
+                try:
+                    emit({"type": "event", "sessionId": session_id, "event": ev})
+                except BrokenPipeError:
+                    stdout_broken = True
+
+        while True:
+            if aborted["flag"]:
+                break
+            watch = [out_fd]
+            if not stdin_eof:
+                watch.append(stdin_fd)
+            try:
+                rlist, _, _ = select.select(watch, [], [], 0.25)
+            except InterruptedError:
+                continue
+            if stdin_fd in rlist:
+                try:
+                    data = os.read(stdin_fd, 4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    stdin_eof = True
+                    aborted["flag"] = True
+                    break
+            if out_fd in rlist:
+                try:
+                    chunk = os.read(out_fd, 65536)
+                except BlockingIOError:
+                    chunk = None
+                except OSError:
+                    chunk = b""
+                if chunk == b"":
+                    if buf:
+                        handle_raw_line(bytes(buf))
+                        buf.clear()
+                    break
+                if chunk:
+                    buf.extend(chunk)
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl == -1:
+                            break
+                        raw_line = bytes(buf[:nl])
+                        del buf[:nl + 1]
+                        handle_raw_line(raw_line)
+                        if stdout_broken:
+                            break
+                if stdout_broken:
+                    break
+            elif proc.poll() is not None:
+                # Drain any remaining buffered bytes after process exit
+                try:
+                    rem = os.read(out_fd, 65536)
+                    if rem:
+                        buf.extend(rem)
+                        continue
+                except (BlockingIOError, OSError):
+                    pass
+                if buf:
+                    handle_raw_line(bytes(buf))
+                    buf.clear()
+                break
+
+        if aborted["flag"] or stdout_broken:
+            kill_process_group(proc)
+        else:
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                kill_process_group(proc)
+
+        rc = proc.returncode
+        finished_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        if not aborted["flag"] and not stdout_broken and rc == 0 and saw_success_result:
+            try:
+                emit({"type": "done", "sessionId": session_id})
+                write_ledger(session_id, {
+                    "sessionId": session_id,
+                    "project": project,
+                    "state": "completed",
+                    "detail": "ok",
+                    "mode": req_mode,
+                    "localExec": req_local_exec,
+                    "model": model or "default",
+                    "effort": effort or "default",
+                    "turnCount": prev_turns + 1,
+                    "lastStartedAt": started_at,
+                    "lastFinishedAt": finished_at,
+                })
+                return 0
+            except BrokenPipeError:
+                write_ledger(session_id, {
+                    "sessionId": session_id,
+                    "project": project,
+                    "state": "unknown",
+                    "detail": "result_undelivered",
+                    "mode": req_mode,
+                    "localExec": req_local_exec,
+                    "model": model or "default",
+                    "effort": effort or "default",
+                    "turnCount": prev_turns + 1,
+                    "lastStartedAt": started_at,
+                    "lastFinishedAt": finished_at,
+                })
+                return 1
+
+        # Failure / interruption classification
+        has_tx_after = bool(transcript_paths(session_id, account=account))
+        if saw_success_result:
+            detail = "result_undelivered"
+            state = "unknown"
+        elif (not resume) and (not saw_init) and (not has_tx_after):
+            detail = "cancelled_before_start" if aborted["flag"] else "exited_before_init"
+            state = "failed_before_exec"
+        elif saw_error_result:
+            detail = "claude_turn_error"
+            state = "unknown"
+        else:
+            detail = "interrupted_during_turn"
+            state = "unknown"
+
+        write_ledger(session_id, {
+            "sessionId": session_id,
+            "project": project,
+            "state": state,
+            "detail": detail,
+            "mode": req_mode,
+            "localExec": req_local_exec,
+            "model": model or "default",
+            "effort": effort or "default",
+            "turnCount": prev_turns + 1 if state != "failed_before_exec" else prev_turns,
+            "lastStartedAt": started_at,
+            "lastFinishedAt": prev_finished,
+        })
+        return 1
+    finally:
+        if img_dir:
+            shutil.rmtree(img_dir, ignore_errors=True)
+        if mcp_dir:
+            shutil.rmtree(mcp_dir, ignore_errors=True)
+        try:
+            os.close(collab_fd)
+        except OSError:
+            pass
+
+
+def cmd_status(session_id=None):
+    ensure_dir(LEDGER_DIR, 0o700)
+    ids = [session_id] if session_id else [
+        os.path.splitext(f)[0]
+        for f in sorted(os.listdir(LEDGER_DIR))
+        if f.endswith(".json")
+    ]
+    out = []
+    for sid in ids:
+        rec = read_ledger(sid)
+        if rec is None:
+            continue
+        rec = dict(rec)
+        rec["transcriptExists"] = bool(transcript_paths(sid))
+        out.append(rec)
+    print(json.dumps({"sessions": out}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_resolve(session_id, action, force=False):
+    if not UUID_RE.match(session_id):
+        print("无效的 sessionId（必须是 UUID）", file=sys.stderr)
+        return 1
+    rec = read_ledger(session_id)
+    if rec is None:
+        print(f"找不到会话记录：{session_id}", file=sys.stderr)
+        return 1
+    has_tx = bool(transcript_paths(session_id))
+    if action == "accept":
+        if not has_tx:
+            print("远端不存在该会话的 transcript，不能标记为可恢复；若首次未落盘请使用 --action reset", file=sys.stderr)
+            return 1
+        rec["state"] = "completed"
+        rec["detail"] = "resolved_accept"
+        rec["resolvedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        write_ledger(session_id, rec)
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+        return 0
+    if action == "reset":
+        if has_tx and not force:
+            print("远端已存在 transcript，拒绝直接 reset；请先人工核对，确需清除请加 --force", file=sys.stderr)
+            return 1
+        rec["state"] = "failed_before_exec"
+        rec["detail"] = "resolved_reset"
+        rec["resolvedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        write_ledger(session_id, rec)
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+        return 0
+    print(f"未知动作：{action}", file=sys.stderr)
+    return 1
+
+
+def main():
+    p = argparse.ArgumentParser(prog="claude-cage-collab")
+    p.add_argument("--stdio-v1", action="store_true", help="Run two-phase stdio v1 protocol")
+    p.add_argument("--status", nargs="?", const="*", metavar="SESSION_ID", help="Inspect collab session ledger")
+    p.add_argument("--resolve", metavar="SESSION_ID", help="Manually resolve an unknown session state")
+    p.add_argument("--action", choices=["accept", "reset"], help="Resolution action for --resolve")
+    p.add_argument("--force", action="store_true", help="Allow reset even when transcript exists")
+    args = p.parse_args()
+
+    if args.stdio_v1:
+        sys.exit(run_stdio_v1())
+    if args.status is not None:
+        sys.exit(cmd_status(None if args.status == "*" else args.status))
+    if args.resolve:
+        if not args.action:
+            p.error("--resolve 需要配合 --action accept|reset")
+        sys.exit(cmd_resolve(args.resolve, args.action, force=args.force))
+    p.print_help(sys.stderr)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Shared seat-lock coordinator for Claude Cage on the VPS.
+
+All Claude entrypoints on the VPS (Collab ACP, Claude Desktop, Cage PTY CLI,
+interactive bash wrapper, and Local VM switching) coordinate through
+/run/claude-cage/ so none can silently kill or race an active session.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+LOCK_DIR = "/run/claude-cage"
+TRANSITION_LOCK = os.path.join(LOCK_DIR, "transition.lock")
+COLLAB_LOCK = os.path.join(LOCK_DIR, "collab.lock")
+PTY_CLAUDE_LOCK = os.path.join(LOCK_DIR, "pty-claude.lock")
+DESKTOP_STARTING_LOCK = os.path.join(LOCK_DIR, "desktop-starting.lock")
+LOCAL_VM_FLAG = os.path.join(LOCK_DIR, "local-vm-active")
+PREFLIGHT_SCRIPT = "/usr/local/bin/claude-preflight-gate.sh"
+MAINT_FLAG = "/run/claude-cage-network-maintenance"
+
+
+def ensure_lock_dir():
+    os.makedirs(LOCK_DIR, mode=0o700, exist_ok=True)
+
+
+def open_lock(path):
+    ensure_lock_dir()
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    return fd
+
+
+def is_flock_held(path):
+    if not os.path.exists(path):
+        return False
+    fd = open_lock(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def acquire_flock_blocking(path, timeout_sec=10.0):
+    fd = open_lock(path)
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+
+
+def acquire_flock_nonblocking(path):
+    fd = open_lock(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+
+
+def scan_dev_processes():
+    """Inspect /proc for live processes owned by current UID (dev)."""
+    uid = os.getuid()
+    my_pid = os.getpid()
+    desktop_pids = []
+    claude_cli_pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        try:
+            st = os.stat(f"/proc/{pid}")
+            if st.st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/comm", "rb") as f:
+                comm = f.read().decode("utf-8", "replace").strip()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read()
+            argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+            joined = " ".join(argv)
+        except OSError:
+            continue
+
+        if comm in ("claude-desktop", "cowork-linux-he"):
+            desktop_pids.append(pid)
+            continue
+        if comm == "Xtigervnc" and ":20" in argv:
+            desktop_pids.append(pid)
+            continue
+        # Match Claude Code CLI binary itself (not helper scripts or desktop).
+        if argv:
+            exe0 = argv[0]
+            if (
+                exe0 == "/home/dev/.local/bin/claude"
+                or exe0.endswith("/@anthropic-ai/claude-code/bin/claude.exe")
+                or exe0.endswith("/claude-code/bin/claude")
+                or (comm in ("claude", "claude.exe") and "claude-code" in joined)
+            ):
+                claude_cli_pids.append(pid)
+    return desktop_pids, claude_cli_pids
+
+
+def seat_status():
+    desktop_pids, claude_cli_pids = scan_dev_processes()
+    collab_busy = is_flock_held(COLLAB_LOCK)
+    pty_busy = is_flock_held(PTY_CLAUDE_LOCK)
+    desktop_starting = is_flock_held(DESKTOP_STARTING_LOCK)
+    desktop_running = bool(desktop_pids) or desktop_starting
+    local_vm_active = os.path.exists(LOCAL_VM_FLAG)
+    return {
+        "collabBusy": collab_busy,
+        "ptyClaudeBusy": pty_busy,
+        "desktopRunning": desktop_running,
+        "desktopStarting": desktop_starting,
+        "desktopPids": desktop_pids,
+        "strayClaudeRunning": bool(claude_cli_pids),
+        "claudeCliPids": claude_cli_pids,
+        "localVmActive": local_vm_active,
+        "anyBusy": collab_busy or pty_busy or desktop_running or bool(claude_cli_pids) or local_vm_active,
+    }
+
+
+def run_preflight_gate():
+    if os.path.exists(MAINT_FLAG):
+        return False, "网络配置正在切换，禁止启动"
+    try:
+        st = os.stat(PREFLIGHT_SCRIPT)
+    except OSError:
+        return False, "启动门禁脚本缺失"
+    if not os.path.isfile(PREFLIGHT_SCRIPT) or st.st_uid != 0 or (st.st_mode & 0o022) != 0 or not os.access(PREFLIGHT_SCRIPT, os.X_OK):
+        return False, "启动门禁脚本权限异常"
+    try:
+        r = subprocess.run(
+            [PREFLIGHT_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "启动门禁超时"
+    except OSError as e:
+        return False, f"启动门禁执行失败: {e}"
+    if r.returncode != 0 or not re.search(r"^\[PREFLIGHT-PASS\] ", r.stdout, re.M):
+        detail = (r.stderr or r.stdout or "门禁未通过").strip().splitlines()
+        return False, detail[-1] if detail else "门禁未通过"
+    return True, r.stdout.strip()
+
+
+def cmd_status(_args):
+    print(json.dumps(seat_status(), ensure_ascii=False))
+    return 0
+
+
+def cmd_check_for_pty(_args):
+    tfd = acquire_flock_blocking(TRANSITION_LOCK, 10.0)
+    if tfd is None:
+        print("[SEAT-BUSY] 无法获取会话锁，请稍后重试", file=sys.stderr)
+        return 1
+    try:
+        if is_flock_held(COLLAB_LOCK):
+            print("[SEAT-BUSY] Cage Collab 正在执行协同任务，请等待本轮完成后再打开终端 Claude", file=sys.stderr)
+            return 1
+        if os.path.exists(LOCAL_VM_FLAG):
+            print("[SEAT-BUSY] 本地 VM 正在运行，禁止并发启动云端 Claude", file=sys.stderr)
+            return 1
+        print("OK")
+        return 0
+    finally:
+        os.close(tfd)
+
+
+def cmd_local_vm_enter(_args):
+    tfd = acquire_flock_blocking(TRANSITION_LOCK, 10.0)
+    if tfd is None:
+        print("[SEAT-BUSY] 无法获取会话锁", file=sys.stderr)
+        return 1
+    try:
+        if is_flock_held(COLLAB_LOCK):
+            print("[SEAT-BUSY] Cage Collab 正在执行协同任务，拒绝切换本地 VM（不会中断协同任务）", file=sys.stderr)
+            return 1
+        ensure_lock_dir()
+        tmp = LOCAL_VM_FLAG + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time(), "pid": os.getpid()}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, LOCAL_VM_FLAG)
+        print("LOCAL_VM_LOCKED")
+        return 0
+    finally:
+        os.close(tfd)
+
+
+def cmd_local_vm_leave(_args):
+    tfd = acquire_flock_blocking(TRANSITION_LOCK, 10.0)
+    if tfd is None:
+        return 1
+    try:
+        try:
+            os.unlink(LOCAL_VM_FLAG)
+        except FileNotFoundError:
+            pass
+        print("LOCAL_VM_UNLOCKED")
+        return 0
+    finally:
+        os.close(tfd)
+
+
+def cmd_run_interactive(args):
+    cmd = args.cmd
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        cmd = ["/home/dev/.local/bin/claude"]
+
+    tfd = acquire_flock_blocking(TRANSITION_LOCK, 10.0)
+    if tfd is None:
+        print("[防封拦截] 会话状态切换中，请稍后重试。", file=sys.stderr)
+        return 1
+    pty_fd = None
+    try:
+        if is_flock_held(COLLAB_LOCK):
+            print("[防封拦截] 检测到 Cage Collab 正在执行协同任务，禁止同时启动交互式 Claude。", file=sys.stderr)
+            return 1
+        if os.path.exists(LOCAL_VM_FLAG):
+            print("[防封拦截] 检测到本地 VM 正在运行，禁止同时启动云端 Claude。", file=sys.stderr)
+            return 1
+        desktop_pids, _ = scan_dev_processes()
+        if desktop_pids or is_flock_held(DESKTOP_STARTING_LOCK):
+            print("[防封拦截] 检测到 Claude Desktop 正在运行！严禁 Desktop 与 CLI 同时多开。", file=sys.stderr)
+            return 1
+        pty_fd = acquire_flock_nonblocking(PTY_CLAUDE_LOCK)
+        if pty_fd is None:
+            print("[防封拦截] 检测到已有 Claude CLI 会话正在运行！严禁多开。", file=sys.stderr)
+            return 1
+        os.ftruncate(pty_fd, 0)
+        os.lseek(pty_fd, 0, os.SEEK_SET)
+        os.write(pty_fd, json.dumps({"pid": os.getpid(), "ts": time.time(), "kind": "interactive"}).encode())
+    finally:
+        os.close(tfd)
+
+    try:
+        ok, msg = run_preflight_gate()
+        if not ok:
+            print(f"[防封拦截] {msg}", file=sys.stderr)
+            return 1
+        proc = subprocess.Popen(cmd)
+        def forward(signum, _frame):
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+        signal.signal(signal.SIGTERM, forward)
+        signal.signal(signal.SIGINT, forward)
+        return proc.wait()
+    finally:
+        if pty_fd is not None:
+            os.close(pty_fd)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="claude-cage-seat")
+    sub = p.add_subparsers(dest="sub", required=True)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    sub.add_parser("check-for-pty").set_defaults(fn=cmd_check_for_pty)
+    sub.add_parser("local-vm-enter").set_defaults(fn=cmd_local_vm_enter)
+    sub.add_parser("local-vm-leave").set_defaults(fn=cmd_local_vm_leave)
+    ri = sub.add_parser("run-interactive")
+    ri.add_argument("cmd", nargs=argparse.REMAINDER)
+    ri.set_defaults(fn=cmd_run_interactive)
+    args = p.parse_args()
+    sys.exit(args.fn(args))
+
+
+if __name__ == "__main__":
+    main()

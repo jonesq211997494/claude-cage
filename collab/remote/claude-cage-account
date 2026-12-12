@@ -1,0 +1,1241 @@
+#!/usr/bin/env python3
+# CLAUDE_CAGE_ACCOUNT_VERSION=2
+"""Multi-account manager and OAuth PTY bridge for Claude Code on the VPS.
+
+All Claude credentials, CLAUDE_CONFIG_DIR profiles, and optional API overrides
+remain strictly inside /home/dev on the VPS (never written to Windows).
+"""
+import argparse
+import errno
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+try:
+    import pty
+    import select
+    import termios
+except ImportError:  # pragma: no cover (non-POSIX local tests)
+    pty = None
+    select = None
+    termios = None
+
+HOME_DIR = "/home/dev"
+DEFAULT_CONFIG_DIR = "/home/dev/.claude"
+ACCOUNTS_DIR = "/home/dev/.claude-accounts"
+STATE_DIR = "/home/dev/.local/state/claude-cage"
+REGISTRY_FILE = os.path.join(STATE_DIR, "accounts.json")
+ENV_DIR = os.path.join(STATE_DIR, "account-envs")
+ACTIVE_ENV_FILE = os.path.join(STATE_DIR, "active-account.env")
+CLAUDE_BIN = "/home/dev/.local/bin/claude"
+SEAT_BIN = "/usr/local/libexec/claude-cage-seat"
+PREFLIGHT_SCRIPT = "/usr/local/bin/claude-preflight-gate.sh"
+MAINT_FLAG = "/run/claude-cage-network-maintenance"
+DESKTOP_CONFIG_DIR = "/home/dev/.config/Claude"
+
+SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+ALLOWED_ENV_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+)
+INHERITABLE_ITEMS = ("settings.json", "commands", "skills", "agents")
+SHARED_HISTORY_DIRS = ("projects", "todos", "plans")
+SHARED_HISTORY_FILES = ("CLAUDE.md",)
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+OAUTH_URL_RE = re.compile(
+    r"https://(?:claude\.ai|console\.anthropic\.com|platform\.claude\.com)/[^\s\"'<>)\]]+"
+)
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def ensure_dir(path, mode=0o700):
+    os.makedirs(path, mode=mode, exist_ok=True)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def atomic_write_text(path, text, mode=0o600):
+    ensure_dir(os.path.dirname(path), 0o700)
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path, obj, mode=0o600):
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", mode=mode)
+
+
+def validate_account_id(acc_id, allow_default=True):
+    if not isinstance(acc_id, str):
+        return False
+    if acc_id == "default":
+        return allow_default
+    return bool(SAFE_ID_RE.fullmatch(acc_id))
+
+
+def slugify_account_id(name, existing_ids):
+    raw = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    base = raw[:20] if raw else "acc"
+    if not re.match(r"^[a-z0-9]", base):
+        base = "acc-" + base
+    if base == "default":
+        base = "acc-alt"
+    cand = base
+    n = 2
+    while cand in existing_ids or not validate_account_id(cand, allow_default=False):
+        suffix = f"-{n}"
+        cand = (base[: 32 - len(suffix)]) + suffix
+        n += 1
+    return cand
+
+
+def account_config_dir(acc_id):
+    if acc_id == "default":
+        return DEFAULT_CONFIG_DIR
+    if not validate_account_id(acc_id, allow_default=False):
+        raise ValueError(f"非法账号 ID: {acc_id}")
+    return os.path.join(ACCOUNTS_DIR, acc_id)
+
+
+def account_env_file(acc_id):
+    if not validate_account_id(acc_id, allow_default=True):
+        raise ValueError(f"非法账号 ID: {acc_id}")
+    return os.path.join(ENV_DIR, f"{acc_id}.json")
+
+
+def mask_secret(val):
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "****"
+    if s.startswith("sk-ant-"):
+        return f"sk-ant-****{s[-4:]}"
+    return f"{s[:4]}****{s[-4:]}"
+
+
+def default_registry():
+    ts = now_ms()
+    return {
+        "version": 1,
+        "activeId": "default",
+        "sharedHistory": True,
+        "accounts": [
+            {
+                "id": "default",
+                "name": "默认主号",
+                "note": "VPS 默认 ~/.claude 配置目录",
+                "builtIn": True,
+                "createdAt": ts,
+                "updatedAt": ts,
+            }
+        ],
+    }
+
+
+def load_registry():
+    if not os.path.isfile(REGISTRY_FILE):
+        reg = default_registry()
+        save_registry(reg)
+        write_active_env(reg)
+        return reg
+    try:
+        with open(REGISTRY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        reg = default_registry()
+        save_registry(reg)
+        write_active_env(reg)
+        return reg
+
+    accounts = data.get("accounts")
+    if not isinstance(accounts, list):
+        accounts = []
+    cleaned = []
+    seen = set()
+    has_default = False
+    ts = now_ms()
+    for item in accounts:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "").strip()
+        if not validate_account_id(aid, allow_default=True) or aid in seen:
+            continue
+        seen.add(aid)
+        if aid == "default":
+            has_default = True
+        cleaned.append(
+            {
+                "id": aid,
+                "name": str(item.get("name") or ("默认主号" if aid == "default" else aid))[:48],
+                "note": str(item.get("note") or "")[:200],
+                "builtIn": aid == "default",
+                "createdAt": int(item.get("createdAt") or ts),
+                "updatedAt": int(item.get("updatedAt") or ts),
+            }
+        )
+    if not has_default:
+        cleaned.insert(0, default_registry()["accounts"][0])
+    active_id = str(data.get("activeId") or "default").strip()
+    if active_id not in {a["id"] for a in cleaned}:
+        active_id = "default"
+    shared_history = data.get("sharedHistory")
+    if not isinstance(shared_history, bool):
+        shared_history = True
+    reg = {
+        "version": 1,
+        "activeId": active_id,
+        "sharedHistory": shared_history,
+        "accounts": cleaned,
+    }
+    sync_shared_history_links(reg)
+    if not os.path.isfile(ACTIVE_ENV_FILE):
+        write_active_env(reg)
+    return reg
+
+
+def save_registry(reg):
+    atomic_write_json(REGISTRY_FILE, reg, mode=0o600)
+
+
+def load_account_env(acc_id):
+    p = account_env_file(acc_id)
+    if not os.path.isfile(p) or os.path.islink(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k in ALLOWED_ENV_KEYS:
+        v = raw.get(k)
+        if isinstance(v, str) and v.strip():
+            # Reject control chars / newlines to keep shell env pristine
+            val = v.strip()
+            if "\n" not in val and "\r" not in val and "\x00" not in val:
+                out[k] = val
+    return out
+
+
+def save_account_env(acc_id, env_dict):
+    p = account_env_file(acc_id)
+    clean = {}
+    for k in ALLOWED_ENV_KEYS:
+        v = env_dict.get(k)
+        if isinstance(v, str) and v.strip():
+            val = v.strip()
+            if "\n" in val or "\r" in val or "\x00" in val:
+                raise ValueError(f"配置项 {k} 包含非法换行符")
+            clean[k] = val
+    if not clean:
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+        return {}
+    atomic_write_json(p, clean, mode=0o600)
+    return clean
+
+
+def mask_api_config(env_dict):
+    api_key = env_dict.get("ANTHROPIC_API_KEY", "")
+    auth_token = env_dict.get("ANTHROPIC_AUTH_TOKEN", "")
+    return {
+        "hasApiKey": bool(api_key),
+        "apiKeyMasked": mask_secret(api_key),
+        "baseUrl": env_dict.get("ANTHROPIC_BASE_URL", ""),
+        "hasAuthToken": bool(auth_token),
+        "authTokenMasked": mask_secret(auth_token),
+        "defaultModel": env_dict.get("ANTHROPIC_MODEL", ""),
+    }
+
+
+def build_active_env_script(active_id, shared_history=True):
+    lines = [
+        "# Generated by claude-cage-account — DO NOT EDIT MANUALLY",
+        f"export CLAUDE_CAGE_ACCOUNT_ID={shlex.quote(active_id)}",
+        f"export CLAUDE_CAGE_SHARED_HISTORY={'1' if shared_history else '0'}",
+    ]
+    if active_id == "default":
+        lines.append("unset CLAUDE_CONFIG_DIR")
+    else:
+        cfg_dir = account_config_dir(active_id)
+        ensure_dir(cfg_dir, 0o700)
+        lines.append(f"export CLAUDE_CONFIG_DIR={shlex.quote(cfg_dir)}")
+    env_dict = load_account_env(active_id)
+    for k in ALLOWED_ENV_KEYS:
+        v = env_dict.get(k, "")
+        if v:
+            lines.append(f"export {k}={shlex.quote(v)}")
+        else:
+            lines.append(f"unset {k}")
+    return "\n".join(lines) + "\n"
+
+
+def write_active_env(reg):
+    script = build_active_env_script(reg["activeId"], shared_history=bool(reg.get("sharedHistory", True)))
+    atomic_write_text(ACTIVE_ENV_FILE, script, mode=0o600)
+
+
+def merge_directory_contents(src_dir, dst_dir):
+    """Merge files from src_dir into dst_dir without overwriting newer existing files."""
+    ensure_dir(dst_dir, 0o700)
+    for root, dirs, files in os.walk(src_dir):
+        rel_root = os.path.relpath(root, src_dir)
+        target_root = dst_dir if rel_root == "." else os.path.join(dst_dir, rel_root)
+        ensure_dir(target_root, 0o700)
+        for d in dirs:
+            ensure_dir(os.path.join(target_root, d), 0o700)
+        for fn in files:
+            s_file = os.path.join(root, fn)
+            d_file = os.path.join(target_root, fn)
+            if os.path.islink(s_file):
+                continue
+            try:
+                if not os.path.exists(d_file):
+                    shutil.copy2(s_file, d_file)
+                else:
+                    s_mt = os.path.getmtime(s_file)
+                    d_mt = os.path.getmtime(d_file)
+                    if s_mt > d_mt:
+                        shutil.copy2(s_file, d_file)
+            except OSError:
+                pass
+
+
+def unlink_shared_symlinks(cfg_dir):
+    """Remove only symlinks inside cfg_dir that point into DEFAULT_CONFIG_DIR."""
+    default_real = os.path.realpath(DEFAULT_CONFIG_DIR)
+    for rel in SHARED_HISTORY_DIRS + SHARED_HISTORY_FILES:
+        p = os.path.join(cfg_dir, rel)
+        if os.path.islink(p):
+            try:
+                target = os.readlink(p)
+                if os.path.realpath(os.path.join(cfg_dir, target)) == os.path.join(default_real, rel):
+                    os.unlink(p)
+            except OSError:
+                pass
+
+
+def sync_shared_history_links(reg):
+    """Ensure secondary accounts link (or isolate) shared history dirs according to reg['sharedHistory']."""
+    shared = bool(reg.get("sharedHistory", True))
+    ensure_dir(DEFAULT_CONFIG_DIR, 0o700)
+    if shared:
+        for rel in SHARED_HISTORY_DIRS:
+            ensure_dir(os.path.join(DEFAULT_CONFIG_DIR, rel), 0o700)
+
+    for acc in reg.get("accounts", []):
+        aid = acc.get("id")
+        if not aid or aid == "default":
+            continue
+        cfg_dir = account_config_dir(aid)
+        if not os.path.isdir(cfg_dir) or os.path.islink(cfg_dir):
+            continue
+        for rel in SHARED_HISTORY_DIRS:
+            canonical = os.path.join(DEFAULT_CONFIG_DIR, rel)
+            link_path = os.path.join(cfg_dir, rel)
+            if shared:
+                if os.path.islink(link_path):
+                    try:
+                        if os.readlink(link_path) == canonical:
+                            continue
+                        os.unlink(link_path)
+                    except OSError:
+                        continue
+                elif os.path.isdir(link_path):
+                    merge_directory_contents(link_path, canonical)
+                    shutil.rmtree(link_path, ignore_errors=True)
+                elif os.path.exists(link_path):
+                    try:
+                        os.unlink(link_path)
+                    except OSError:
+                        continue
+                try:
+                    os.symlink(canonical, link_path)
+                except OSError:
+                    pass
+            else:
+                if os.path.islink(link_path):
+                    try:
+                        if os.readlink(link_path) == canonical:
+                            os.unlink(link_path)
+                            ensure_dir(link_path, 0o700)
+                    except OSError:
+                        pass
+
+        # Global CLAUDE.md sharing
+        for rel in SHARED_HISTORY_FILES:
+            canonical = os.path.join(DEFAULT_CONFIG_DIR, rel)
+            link_path = os.path.join(cfg_dir, rel)
+            if shared:
+                if os.path.isfile(canonical) and not os.path.islink(canonical):
+                    if os.path.islink(link_path):
+                        try:
+                            if os.readlink(link_path) == canonical:
+                                continue
+                            os.unlink(link_path)
+                        except OSError:
+                            continue
+                    elif os.path.isfile(link_path):
+                        # Preserve non-empty account-specific file only if canonical is empty
+                        try:
+                            if os.path.getsize(canonical) == 0 and os.path.getsize(link_path) > 0:
+                                shutil.copy2(link_path, canonical)
+                            os.unlink(link_path)
+                        except OSError:
+                            continue
+                    try:
+                        os.symlink(canonical, link_path)
+                    except OSError:
+                        pass
+            else:
+                if os.path.islink(link_path):
+                    try:
+                        if os.readlink(link_path) == canonical:
+                            os.unlink(link_path)
+                            if os.path.isfile(canonical):
+                                shutil.copy2(canonical, link_path)
+                    except OSError:
+                        pass
+
+
+def copy_non_secret_prefs(dst_dir, shared_history=True):
+    if not os.path.isdir(DEFAULT_CONFIG_DIR):
+        return []
+    copied = []
+    items = INHERITABLE_ITEMS if shared_history else ("CLAUDE.md",) + INHERITABLE_ITEMS
+    for name in items:
+        src = os.path.join(DEFAULT_CONFIG_DIR, name)
+        dst = os.path.join(dst_dir, name)
+        if not os.path.exists(src) or os.path.islink(src):
+            continue
+        try:
+            if os.path.isfile(src):
+                shutil.copy2(src, dst)
+                copied.append(name)
+            elif os.path.isdir(src):
+                shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=True)
+                copied.append(name)
+        except OSError:
+            pass
+    return copied
+
+
+def build_claude_subenv(acc_id, include_api_env=True):
+    env = os.environ.copy()
+    env["HOME"] = HOME_DIR
+    env["LANG"] = "zh_TW.UTF-8"
+    env["LC_ALL"] = "zh_TW.UTF-8"
+    env["NO_COLOR"] = "1"
+    env["PATH"] = f"{HOME_DIR}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    for k in ALLOWED_ENV_KEYS:
+        env.pop(k, None)
+    if acc_id != "default":
+        env["CLAUDE_CONFIG_DIR"] = account_config_dir(acc_id)
+    if include_api_env:
+        for k, v in load_account_env(acc_id).items():
+            env[k] = v
+    return env
+
+
+def read_seat_status():
+    if os.path.isfile(SEAT_BIN) and os.access(SEAT_BIN, os.X_OK):
+        try:
+            r = subprocess.run(
+                [SEAT_BIN, "status"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=6,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                return json.loads(r.stdout.strip())
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return {
+        "collabBusy": False,
+        "ptyClaudeBusy": False,
+        "desktopRunning": False,
+        "desktopStarting": False,
+        "desktopPids": [],
+        "strayClaudeRunning": False,
+        "claudeCliPids": [],
+        "localVmActive": False,
+        "anyBusy": False,
+    }
+
+
+def read_desktop_status(seat):
+    cookies_path = os.path.join(DESKTOP_CONFIG_DIR, "Cookies")
+    cookies_exists = os.path.isfile(cookies_path)
+    cookies_mtime = None
+    if cookies_exists:
+        try:
+            cookies_mtime = int(os.path.getmtime(cookies_path) * 1000)
+        except OSError:
+            pass
+    return {
+        "running": bool(seat.get("desktopRunning")),
+        "pids": seat.get("desktopPids") or [],
+        "cookiesExists": cookies_exists,
+        "cookiesMtimeMs": cookies_mtime,
+        "configDir": DESKTOP_CONFIG_DIR,
+    }
+
+
+def read_claude_version():
+    if not os.path.isfile(CLAUDE_BIN):
+        return ""
+    try:
+        r = subprocess.run(
+            [CLAUDE_BIN, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0:
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            return lines[0] if lines else ""
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def count_projects_dir(proj_dir):
+    session_count = 0
+    last_activity_at = None
+    if os.path.isdir(proj_dir):
+        for fp in glob.glob(os.path.join(proj_dir, "*", "*.jsonl")):
+            session_count += 1
+            try:
+                mt = int(os.path.getmtime(fp) * 1000)
+                if last_activity_at is None or mt > last_activity_at:
+                    last_activity_at = mt
+            except OSError:
+                pass
+    return session_count, last_activity_at
+
+
+def inspect_account(acc, active_id, shared_history=True):
+    aid = acc["id"]
+    cfg_dir = account_config_dir(aid)
+    cfg_exists = os.path.isdir(cfg_dir)
+    env_dict = load_account_env(aid)
+    api_cfg = mask_api_config(env_dict)
+    cred_path = os.path.join(cfg_dir, ".credentials.json")
+    has_oauth_file = os.path.isfile(cred_path)
+
+    proj_dir = os.path.join(DEFAULT_CONFIG_DIR, "projects") if shared_history else os.path.join(cfg_dir, "projects")
+    session_count, last_activity_at = count_projects_dir(proj_dir)
+
+    auth_info = {}
+    probe_err = ""
+    if os.path.isfile(CLAUDE_BIN) and os.access(CLAUDE_BIN, os.X_OK):
+        try:
+            r = subprocess.run(
+                [CLAUDE_BIN, "auth", "status"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=build_claude_subenv(aid, include_api_env=True),
+                timeout=8,
+            )
+            raw_out = (r.stdout or "").strip()
+            if raw_out:
+                try:
+                    auth_info = json.loads(raw_out)
+                except ValueError:
+                    probe_err = raw_out[:200]
+            elif r.returncode != 0:
+                probe_err = (r.stderr or f"exit {r.returncode}").strip()[:200]
+        except subprocess.TimeoutExpired:
+            probe_err = "auth status 超时"
+        except OSError as e:
+            probe_err = str(e)[:200]
+    else:
+        probe_err = "未找到 Claude CLI"
+
+    return {
+        "id": aid,
+        "name": acc["name"],
+        "note": acc.get("note", ""),
+        "builtIn": bool(acc.get("builtIn", aid == "default")),
+        "active": aid == active_id,
+        "configDir": cfg_dir,
+        "configExists": cfg_exists,
+        "createdAt": acc.get("createdAt"),
+        "updatedAt": acc.get("updatedAt"),
+        "loggedIn": bool(auth_info.get("loggedIn")),
+        "authMethod": str(auth_info.get("authMethod") or "none"),
+        "apiProvider": str(auth_info.get("apiProvider") or "firstParty"),
+        "email": str(auth_info.get("email") or ""),
+        "orgId": str(auth_info.get("orgId") or ""),
+        "orgName": str(auth_info.get("orgName") or ""),
+        "subscriptionType": str(auth_info.get("subscriptionType") or ""),
+        "loginExpiresAt": auth_info.get("loginExpiresAt"),
+        "hasOAuthFile": has_oauth_file,
+        "sessionCount": session_count,
+        "lastActivityAt": last_activity_at,
+        "apiConfig": api_cfg,
+        "probeError": probe_err,
+    }
+
+
+def build_status_payload(reg):
+    seat = read_seat_status()
+    shared = bool(reg.get("sharedHistory", True))
+    shared_dir = os.path.join(DEFAULT_CONFIG_DIR, "projects")
+    shared_count, shared_last = count_projects_dir(shared_dir)
+    accounts = [inspect_account(a, reg["activeId"], shared_history=shared) for a in reg["accounts"]]
+    return {
+        "ok": True,
+        "activeId": reg["activeId"],
+        "activeConfigDir": account_config_dir(reg["activeId"]),
+        "sharedHistory": shared,
+        "sharedProjectsDir": shared_dir,
+        "sharedSessionCount": shared_count,
+        "sharedLastActivityAt": shared_last,
+        "claudeVersion": read_claude_version(),
+        "accounts": accounts,
+        "seat": seat,
+        "desktop": read_desktop_status(seat),
+        "checkedAt": now_ms(),
+    }
+
+
+def check_preflight_gate():
+    if os.path.exists(MAINT_FLAG):
+        return False, "网络配置正在切换，禁止执行 Claude 登录"
+    try:
+        lst = os.lstat(PREFLIGHT_SCRIPT)
+    except OSError:
+        return False, "轨道 1 防封门禁脚本缺失，已拦截登录"
+    if (
+        os.path.islink(PREFLIGHT_SCRIPT)
+        or not os.path.isfile(PREFLIGHT_SCRIPT)
+        or lst.st_uid != 0
+        or (lst.st_mode & 0o022) != 0
+        or not os.access(PREFLIGHT_SCRIPT, os.X_OK)
+    ):
+        return False, "轨道 1 防封门禁脚本权限异常，已拦截登录"
+    try:
+        r = subprocess.run(
+            [PREFLIGHT_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "轨道 1 防封门禁检查超时"
+    except OSError as e:
+        return False, f"轨道 1 防封门禁执行失败: {e}"
+    if r.returncode != 0 or not re.search(r"^\[PREFLIGHT-PASS\] ", r.stdout, re.M):
+        lines = (r.stderr or r.stdout or "轨道 1 防封检查未通过").strip().splitlines()
+        return False, lines[-1] if lines else "轨道 1 防封检查未通过"
+    for ln in reversed(r.stdout.splitlines()):
+        if ln.startswith("[PREFLIGHT-PASS]"):
+            return True, ln
+    return True, "[PREFLIGHT-PASS] OK"
+
+
+def cmd_status(_args):
+    reg = load_registry()
+    print(json.dumps(build_status_payload(reg), ensure_ascii=False))
+    return 0
+
+
+def cmd_resolve(args):
+    reg = load_registry()
+    aid = args.id or reg["activeId"]
+    acc = next((a for a in reg["accounts"] if a["id"] == aid), None)
+    if not acc:
+        print(json.dumps({"ok": False, "error": f"账号不存在: {aid}"}, ensure_ascii=False))
+        return 1
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "id": acc["id"],
+                "name": acc["name"],
+                "configDir": account_config_dir(acc["id"]),
+                "isDefault": acc["id"] == "default",
+                "active": acc["id"] == reg["activeId"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def cmd_add(args):
+    reg = load_registry()
+    name = (args.name or "").strip()[:48]
+    if not name:
+        print(json.dumps({"ok": False, "error": "账号名称不能为空"}, ensure_ascii=False))
+        return 1
+    existing_ids = {a["id"] for a in reg["accounts"]}
+    if args.id:
+        aid = args.id.strip().lower()
+        if not validate_account_id(aid, allow_default=False):
+            print(
+                json.dumps(
+                    {"ok": False, "error": "账号 ID 仅支持小写字母、数字、连字符和下划线（最多 32 位，不能为 default）"},
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+        if aid in existing_ids:
+            print(json.dumps({"ok": False, "error": f"账号 ID 已存在: {aid}"}, ensure_ascii=False))
+            return 1
+    else:
+        aid = slugify_account_id(name, existing_ids)
+
+    cfg_dir = account_config_dir(aid)
+    ensure_dir(ACCOUNTS_DIR, 0o700)
+    # Removed accounts keep their files. Never attach an old directory, even via a link.
+    try:
+        os.mkdir(cfg_dir, 0o700)
+    except FileExistsError:
+        print(json.dumps({"ok": False, "code": "DIRECTORY_EXISTS", "error": "此账号目录已存在，未复用旧历史，请另选 ID"}, ensure_ascii=False))
+        return 1
+    copied = copy_non_secret_prefs(cfg_dir, shared_history=bool(reg.get("sharedHistory", True))) if args.inherit_prefs else []
+
+    ts = now_ms()
+    rec = {
+        "id": aid,
+        "name": name,
+        "note": (args.note or "").strip()[:200],
+        "builtIn": False,
+        "createdAt": ts,
+        "updatedAt": ts,
+    }
+    reg["accounts"].append(rec)
+    sync_shared_history_links(reg)
+    if args.activate:
+        seat = read_seat_status()
+        if not seat.get("collabBusy") and not seat.get("ptyClaudeBusy"):
+            reg["activeId"] = aid
+    save_registry(reg)
+    write_active_env(reg)
+    payload = build_status_payload(reg)
+    payload["addedId"] = aid
+    payload["copiedPrefs"] = copied
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def cmd_update(args):
+    reg = load_registry()
+    acc = next((a for a in reg["accounts"] if a["id"] == args.id), None)
+    if not acc:
+        print(json.dumps({"ok": False, "error": f"账号不存在: {args.id}"}, ensure_ascii=False))
+        return 1
+    if args.name is not None:
+        nm = args.name.strip()[:48]
+        if not nm:
+            print(json.dumps({"ok": False, "error": "账号名称不能为空"}, ensure_ascii=False))
+            return 1
+        acc["name"] = nm
+    if args.note is not None:
+        acc["note"] = args.note.strip()[:200]
+    acc["updatedAt"] = now_ms()
+    save_registry(reg)
+    print(json.dumps(build_status_payload(reg), ensure_ascii=False))
+    return 0
+
+
+def cmd_switch(args):
+    reg = load_registry()
+    acc = next((a for a in reg["accounts"] if a["id"] == args.id), None)
+    if not acc:
+        print(json.dumps({"ok": False, "error": f"账号不存在: {args.id}"}, ensure_ascii=False))
+        return 1
+    if reg["activeId"] != acc["id"]:
+        seat = read_seat_status()
+        if seat.get("collabBusy"):
+            print(
+                json.dumps(
+                    {"ok": False, "code": "SEAT_BUSY", "error": "多 Agent 协同任务正在运行中，请等待本轮结束后再切换账号"},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        if seat.get("ptyClaudeBusy"):
+            print(
+                json.dumps(
+                    {"ok": False, "code": "SEAT_BUSY", "error": "已有运行中的 Claude Code CLI 终端会话，请先关闭后再切换账号"},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+    reg["activeId"] = acc["id"]
+    save_registry(reg)
+    write_active_env(reg)
+    print(json.dumps(build_status_payload(reg), ensure_ascii=False))
+    return 0
+
+
+def cmd_logout(args):
+    reg = load_registry()
+    acc = next((a for a in reg["accounts"] if a["id"] == args.id), None)
+    if not acc:
+        print(json.dumps({"ok": False, "error": f"账号不存在: {args.id}"}, ensure_ascii=False))
+        return 1
+    if not os.path.isfile(CLAUDE_BIN):
+        print(json.dumps({"ok": False, "error": "未找到 Claude CLI"}, ensure_ascii=False))
+        return 1
+    try:
+        r = subprocess.run(
+            [CLAUDE_BIN, "auth", "logout"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=build_claude_subenv(acc["id"], include_api_env=False),
+            timeout=15,
+        )
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(json.dumps({"ok": False, "error": f"退出登录失败: {e}"}, ensure_ascii=False))
+        return 1
+    payload = build_status_payload(reg)
+    payload["logoutOutput"] = out[:400]
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def cmd_remove(args):
+    reg = load_registry()
+    aid = args.id
+    if aid == "default":
+        print(json.dumps({"ok": False, "error": "默认主号不可删除（可以退出登录或修改备注）"}, ensure_ascii=False))
+        return 1
+    acc = next((a for a in reg["accounts"] if a["id"] == aid), None)
+    if not acc:
+        print(json.dumps({"ok": False, "error": f"账号不存在: {aid}"}, ensure_ascii=False))
+        return 1
+    if reg["activeId"] == aid:
+        seat = read_seat_status()
+        if seat.get("collabBusy") or seat.get("ptyClaudeBusy"):
+            print(
+                json.dumps(
+                    {"ok": False, "code": "SEAT_BUSY", "error": "当前账号正在运行协同或 CLI 会话，请结束后再删除"},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        reg["activeId"] = "default"
+    reg["accounts"] = [a for a in reg["accounts"] if a["id"] != aid]
+    save_registry(reg)
+    try:
+        os.unlink(account_env_file(aid))
+    except FileNotFoundError:
+        pass
+    write_active_env(reg)
+    if args.purge_files:
+        cfg_dir = account_config_dir(aid)
+        base_real = os.path.realpath(ACCOUNTS_DIR)
+        if os.path.isdir(cfg_dir) and not os.path.islink(cfg_dir):
+            target_real = os.path.realpath(cfg_dir)
+            if os.path.dirname(target_real) == base_real:
+                # Defensive: unlink symlinks to shared history first so shared /home/dev/.claude/projects is never touched
+                unlink_shared_symlinks(target_real)
+                shutil.rmtree(target_real, ignore_errors=True)
+    print(json.dumps(build_status_payload(reg), ensure_ascii=False))
+    return 0
+
+
+def cmd_set_shared_history(args):
+    reg = load_registry()
+    enabled = args.enabled == "true"
+    seat = read_seat_status()
+    if bool(reg.get("sharedHistory", True)) != enabled:
+        if seat.get("collabBusy") or seat.get("ptyClaudeBusy"):
+            print(
+                json.dumps(
+                    {"ok": False, "code": "SEAT_BUSY", "error": "当前有运行中的 CLI 或协同会话，请结束后再切换会话共享模式"},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+    reg["sharedHistory"] = enabled
+    sync_shared_history_links(reg)
+    save_registry(reg)
+    write_active_env(reg)
+    print(json.dumps(build_status_payload(reg), ensure_ascii=False))
+    return 0
+
+
+def cmd_set_env(args):
+    reg = load_registry()
+    acc = next((a for a in reg["accounts"] if a["id"] == args.id), None)
+    if not acc:
+        print(json.dumps({"ok": False, "error": f"账号不存在: {args.id}"}, ensure_ascii=False))
+        return 1
+    raw = sys.stdin.read(65536)
+    try:
+        patch = json.loads(raw or "{}")
+    except ValueError:
+        print(json.dumps({"ok": False, "error": "无效的 JSON 配置"}, ensure_ascii=False))
+        return 1
+    if not isinstance(patch, dict):
+        print(json.dumps({"ok": False, "error": "无效的配置结构"}, ensure_ascii=False))
+        return 1
+
+    cur = load_account_env(acc["id"])
+    if patch.get("clearAll"):
+        cur = {}
+    else:
+        if patch.get("clearApiKey"):
+            cur.pop("ANTHROPIC_API_KEY", None)
+        elif isinstance(patch.get("apiKey"), str) and patch["apiKey"].strip():
+            cur["ANTHROPIC_API_KEY"] = patch["apiKey"].strip()
+
+        if patch.get("clearAuthToken"):
+            cur.pop("ANTHROPIC_AUTH_TOKEN", None)
+        elif isinstance(patch.get("authToken"), str) and patch["authToken"].strip():
+            cur["ANTHROPIC_AUTH_TOKEN"] = patch["authToken"].strip()
+
+        if "baseUrl" in patch:
+            bu = str(patch.get("baseUrl") or "").strip()
+            if not bu:
+                cur.pop("ANTHROPIC_BASE_URL", None)
+            elif not re.match(r"^https?://[^\s]+$", bu):
+                print(json.dumps({"ok": False, "error": "Base URL 必须以 http:// 或 https:// 开头"}, ensure_ascii=False))
+                return 1
+            else:
+                cur["ANTHROPIC_BASE_URL"] = bu
+
+        if "defaultModel" in patch:
+            dm = str(patch.get("defaultModel") or "").strip()
+            if dm:
+                cur["ANTHROPIC_MODEL"] = dm[:120]
+            else:
+                cur.pop("ANTHROPIC_MODEL", None)
+
+    try:
+        save_account_env(acc["id"], cur)
+    except ValueError as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        return 1
+    acc["updatedAt"] = now_ms()
+    save_registry(reg)
+    write_active_env(reg)
+    print(json.dumps(build_status_payload(reg), ensure_ascii=False))
+    return 0
+
+
+def emit_event(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def strip_ansi(text):
+    return ANSI_RE.sub("", text)
+
+
+def set_pty_winsize(fd, rows, cols):
+    if termios is None:
+        return
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+
+
+def kill_child_tree(pid):
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        try:
+            wp, _ = os.waitpid(pid, os.WNOHANG)
+            if wp == pid:
+                return
+        except ChildProcessError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+
+
+def cmd_login_pty(args):
+    if pty is None or select is None:
+        emit_event({"t": "error", "message": "当前系统不支持 PTY 登录桥"})
+        emit_event({"t": "exit", "code": 1})
+        return 1
+
+    reg = load_registry()
+    aid = args.id or reg["activeId"]
+    acc = next((a for a in reg["accounts"] if a["id"] == aid), None)
+    if not acc:
+        emit_event({"t": "error", "message": f"账号不存在: {aid}"})
+        emit_event({"t": "exit", "code": 1})
+        return 1
+
+    emit_event({"t": "stage", "stage": "preflight", "message": "正在校验指定出口与 Kill Switch…"})
+    ok, detail = check_preflight_gate()
+    if not ok:
+        emit_event({"t": "preflight", "ok": False, "detail": detail})
+        emit_event({"t": "error", "message": detail})
+        emit_event({"t": "exit", "code": 1})
+        return 1
+    emit_event({"t": "preflight", "ok": True, "detail": detail})
+
+    cfg_dir = account_config_dir(aid)
+    ensure_dir(cfg_dir, 0o700)
+
+    method = args.method if args.method in ("claudeai", "console", "sso") else "claudeai"
+    cmd = [CLAUDE_BIN, "auth", "login"]
+    if method == "console":
+        cmd.append("--console")
+    elif method == "sso":
+        cmd.append("--sso")
+    else:
+        cmd.append("--claudeai")
+    if args.email and args.email.strip():
+        cmd += ["--email", args.email.strip()[:160]]
+
+    env = build_claude_subenv(aid, include_api_env=False)
+    env["BROWSER"] = "/bin/true"
+    env["TERM"] = "xterm-256color"
+
+    pid, mfd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(HOME_DIR)
+        except OSError:
+            pass
+        os.execvpe(cmd[0], cmd, env)
+        os._exit(127)
+
+    # Wide PTY prevents long OAuth authorization URLs from soft-wrapping!
+    set_pty_winsize(mfd, 40, 2000)
+
+    stdin_fd = sys.stdin.fileno()
+    in_buf = b""
+    seen_urls = set()
+    clean_accum = ""
+    started = time.monotonic()
+    timeout_sec = max(30, min(900, int(args.timeout or 600)))
+    exit_code = None
+
+    try:
+        while True:
+            if time.monotonic() - started > timeout_sec:
+                emit_event({"t": "error", "message": "登录超时（10 分钟未完成），已自动中止"})
+                kill_child_tree(pid)
+                exit_code = 124
+                break
+
+            try:
+                rl, _, _ = select.select([mfd, stdin_fd], [], [], 0.2)
+            except InterruptedError:
+                continue
+
+            if mfd in rl:
+                try:
+                    data = os.read(mfd, 16384)
+                except OSError as e:
+                    if e.errno == errno.EIO:
+                        data = b""
+                    else:
+                        raise
+                if not data:
+                    try:
+                        _, st = os.waitpid(pid, 0)
+                        exit_code = os.waitstatus_to_exitcode(st) if hasattr(os, "waitstatus_to_exitcode") else 0
+                    except ChildProcessError:
+                        exit_code = 0
+                    break
+                text = data.decode("utf-8", "replace")
+                emit_event({"t": "out", "text": text})
+                clean_accum = (clean_accum + strip_ansi(text))[-16384:]
+                for m in OAUTH_URL_RE.finditer(clean_accum):
+                    url = m.group(0).rstrip(".,;:")
+                    if url not in seen_urls:
+                        seen_urls.add(url)
+                        emit_event({"t": "url", "url": url})
+
+            if stdin_fd in rl:
+                try:
+                    ch = os.read(stdin_fd, 4096)
+                except OSError:
+                    ch = b""
+                if not ch:
+                    # Parent SSH client closed stdin -> terminate cleanly to avoid orphan process
+                    kill_child_tree(pid)
+                    exit_code = 130
+                    break
+                in_buf += ch
+                while b"\n" in in_buf:
+                    raw_ln, in_buf = in_buf.split(b"\n", 1)
+                    raw_ln = raw_ln.strip()
+                    if not raw_ln:
+                        continue
+                    try:
+                        msg = json.loads(raw_ln.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    t = msg.get("t")
+                    if t == "cancel":
+                        kill_child_tree(pid)
+                        emit_event({"t": "error", "message": "已取消登录"})
+                        exit_code = 130
+                        break
+                    elif t == "input" and isinstance(msg.get("text"), str):
+                        payload = msg["text"].encode("utf-8")
+                        if payload:
+                            os.write(mfd, payload)
+                if exit_code is not None:
+                    break
+
+            try:
+                wp, st = os.waitpid(pid, os.WNOHANG)
+                if wp == pid:
+                    # Drain any remaining PTY output
+                    while True:
+                        r2, _, _ = select.select([mfd], [], [], 0.05)
+                        if not r2:
+                            break
+                        try:
+                            tail = os.read(mfd, 16384)
+                        except OSError:
+                            break
+                        if not tail:
+                            break
+                        emit_event({"t": "out", "text": tail.decode("utf-8", "replace")})
+                    exit_code = os.waitstatus_to_exitcode(st) if hasattr(os, "waitstatus_to_exitcode") else 0
+                    break
+            except ChildProcessError:
+                exit_code = 0
+                break
+    finally:
+        try:
+            os.close(mfd)
+        except OSError:
+            pass
+
+    if exit_code is None:
+        exit_code = 1
+    emit_event({"t": "exit", "code": exit_code})
+    return exit_code
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="claude-cage-account")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+
+    p_res = sub.add_parser("resolve")
+    p_res.add_argument("--id", default="")
+
+    p_add = sub.add_parser("add")
+    p_add.add_argument("--name", required=True)
+    p_add.add_argument("--id", default="")
+    p_add.add_argument("--note", default="")
+    p_add.add_argument("--inherit-prefs", action="store_true")
+    p_add.add_argument("--activate", action="store_true")
+
+    p_upd = sub.add_parser("update")
+    p_upd.add_argument("--id", required=True)
+    p_upd.add_argument("--name", default=None)
+    p_upd.add_argument("--note", default=None)
+
+    p_sw = sub.add_parser("switch")
+    p_sw.add_argument("--id", required=True)
+
+    p_lo = sub.add_parser("logout")
+    p_lo.add_argument("--id", required=True)
+
+    p_rm = sub.add_parser("remove")
+    p_rm.add_argument("--id", required=True)
+    p_rm.add_argument("--purge-files", action="store_true")
+
+    p_env = sub.add_parser("set-env")
+    p_env.add_argument("--id", required=True)
+
+    p_sh = sub.add_parser("set-shared-history")
+    p_sh.add_argument("--enabled", required=True, choices=["true", "false"])
+
+    p_lp = sub.add_parser("login-pty")
+    p_lp.add_argument("--id", default="")
+    p_lp.add_argument("--method", default="claudeai", choices=["claudeai", "console", "sso"])
+    p_lp.add_argument("--email", default="")
+    p_lp.add_argument("--timeout", type=int, default=600)
+
+    args = p.parse_args(argv)
+    dispatch = {
+        "status": cmd_status,
+        "resolve": cmd_resolve,
+        "add": cmd_add,
+        "update": cmd_update,
+        "switch": cmd_switch,
+        "logout": cmd_logout,
+        "remove": cmd_remove,
+        "set-env": cmd_set_env,
+        "set-shared-history": cmd_set_shared_history,
+        "login-pty": cmd_login_pty,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
