@@ -1,0 +1,25 @@
+# Private local state and external runtimes
+.app-profile/
+.projects.json
+node_modules/
+runtime/
+*.key
+*.pem
+*.pfx
+*.env
+.env*
+*.token
+*.log
+*.tmp
+*.zip
+__pycache__/
+*.pyc
+app-config.json
+live-mounts.json
+collab-state.json
+collab-projects.json
+collab-bindings/
+account-status.json
+local-exec-*.json
+health-timeline-*.json
+.hwm
